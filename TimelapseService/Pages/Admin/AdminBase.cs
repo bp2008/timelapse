@@ -483,7 +483,7 @@ namespace Timelapse.Pages.Admin
 			Type type;
 			if (!pageKeyToType.TryGetValue(pageKey, out type))
 			{
-				p.writeFailure();
+				p.Response.Simple("404 Not Found");
 				return;
 			}
 			ConstructorInfo ctor = type.GetConstructor(new Type[0]);
@@ -492,16 +492,15 @@ namespace Timelapse.Pages.Admin
 			string str = page.GetHtml(p, s, pageKey);
 			if (str == null)
 			{
-				p.writeFailure("500 Internal Server Error");
+				p.Response.Simple("500 Internal Server Error");
 				return;
 			}
-			p.writeSuccess();
-			p.outputStream.Write(str);
+			p.Response.FullResponseUTF8(str, "text/html; charset=utf-8");
 		}
 
 		public static string HandleSaveList(HttpProcessor p, Session s)
 		{
-			string pageKey = p.GetPostParam("pagename").ToLower();
+			string pageKey = p.Request.GetPostParam("pagename").ToLower();
 
 			if (s.permission < 100)
 				return "0Insufficient Permission";
@@ -516,7 +515,7 @@ namespace Timelapse.Pages.Admin
 
 			SortedList<string, SortedList<string, string>> items = new SortedList<string, SortedList<string, string>>();
 
-			string rawFullItemString = p.GetPostParam("items");
+			string rawFullItemString = p.Request.GetPostParam("items");
 			string[] itemStrings = rawFullItemString.Split('|');
 			foreach (string itemString in itemStrings)
 			{

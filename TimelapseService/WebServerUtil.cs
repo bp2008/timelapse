@@ -76,10 +76,9 @@ namespace Timelapse
 							byte[] jpegData = msJpg.ToArray();
 							List<KeyValuePair<string, string>> headers = new List<KeyValuePair<string, string>>();
 							headers.Add(new KeyValuePair<string, string>("Content-Disposition", "inline; filename=\"" + cs.name + " " + entry.LastModified.ToString("yyyy-MM-dd HH-mm-ss") + ".jpg\""));
-							p.writeSuccess("image/jpeg", jpegData.Length, additionalHeaders: headers);
-							p.outputStream.Flush();
-							p.tcpStream.Write(jpegData, 0, jpegData.Length);
-							p.tcpStream.Flush();
+
+							p.Response.FullResponseBytes(jpegData, "image/jpeg");
+							headers.ForEach(h => p.Response.Headers[h.Key] = h.Value);
 						}
 					}
 				}
@@ -108,9 +107,9 @@ namespace Timelapse
 				lastUrlRedirectionList = currentRedirectList;
 			}
 			string urlTarget;
-			if (urlRedirections.TryGetValue(p.request_url.AbsolutePath.ToLower().TrimStart('/'), out urlTarget))
+			if (urlRedirections.TryGetValue(p.Request.Url.AbsolutePath.ToLower().TrimStart('/'), out urlTarget))
 			{
-				p.writeRedirect(urlTarget);
+				p.Response.Redirect(urlTarget);
 				return true;
 			}
 			return false;

@@ -35,7 +35,7 @@ namespace Timelapse.API.Handlers
 
 			string path = cs.id + "/" + latestImagePathPart;
 
-			if (path == Context.httpProcessor.GetHeaderValue("if-none-match"))
+			if (path == Context.httpProcessor.Request.Headers.Get("if-none-match"))
 				return new StatusCodeResult("304 Not Modified") { ContentType = "image/jpeg" };
 			byte[] data = WebServerUtil.GetImageData(path);
 			JpegImageResult result = new JpegImageResult(data);
@@ -43,7 +43,7 @@ namespace Timelapse.API.Handlers
 			List<KeyValuePair<string, string>> headers = WebServerUtil.GetCacheEtagHeaders(TimeSpan.Zero, path);
 			FileInfo imgFile = new FileInfo(TimelapseGlobals.ImageArchiveDirectoryBase + path);
 			headers.Add(new KeyValuePair<string, string>("Content-Disposition", "inline; filename=\"" + cs.name + " " + imgFile.Name.Substring(0, imgFile.Name.Length - imgFile.Extension.Length) + ".jpg\""));
-			headers.ForEach(h => result.AddOrUpdateHeader(h.Key, h.Value));
+			headers.ForEach(h => result.headers[h.Key] = h.Value);
 
 			return result;
 		}

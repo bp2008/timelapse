@@ -32,7 +32,8 @@ router.onReady(() =>
 	const matchedComponents = router.getMatchedComponents();
 
 	if (matchedComponents.length < 1)
-		window.location.replace(appContext.appPath + "404.html");
-
+	{
+		//window.location.replace(appContext.appPath + "404.html");
+	}
 	myApp.$mount('#app');
 });

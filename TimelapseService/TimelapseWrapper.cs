@@ -82,7 +82,6 @@ namespace Timelapse
 					cfg.users.Add(new User("admin", "admin", 100));
 				cfg.Save(Globals.ConfigFilePath);
 			}
-			SimpleHttpLogger.RegisterLogger(Logger.httpLogger);
 
 			// The ASP.NET implementation does not currently support request throttling, though output throttling should be more-or-less possible easily.
 			GlobalThrottledStream.ThrottlingManager.Initialize(3);
@@ -101,12 +100,11 @@ namespace Timelapse
 
 			startTime = DateTime.Now;
 
-			httpServer = new TimelapseServer(cfg.webport, cfg.webport_https);
+			httpServer = new TimelapseServer();
 			httpServer.XForwardedForHeader = true;
 			httpServer.SocketBound += HttpServer_SocketBound;
-			httpServer.Start();
+			httpServer.SetBindings(cfg.webport, cfg.webport_https);
 
-			Logger.StartLoggingThreads();
 
 			thrMaintainCameras?.Abort();
 			thrMaintainCameras = new Thread(MaintainCamerasLoop);
@@ -123,11 +121,7 @@ namespace Timelapse
 		public void Stop()
 		{
 			if (httpServer != null)
-			{
 				httpServer.Stop();
-				httpServer.Join(1000);
-			}
-			Logger.StopLoggingThreads();
 
 			thrMaintainCameras?.Abort();
 			thrMaintainCameras = null;

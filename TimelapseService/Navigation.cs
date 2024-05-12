@@ -7,6 +7,7 @@ using Timelapse.Configuration;
 using System.Web;
 using System.Threading;
 using BPUtil;
+using System.Drawing;
 
 namespace Timelapse
 {
@@ -280,6 +281,36 @@ namespace Timelapse
 				}
 			}
 			return null;
+		}
+		/// <summary>
+		/// Returns an array of URLs for every image in the given date range.
+		/// </summary>
+		/// <param name="cs">Camera to get image URLs for.</param>
+		/// <param name="start">Start date (inclusive)</param>
+		/// <param name="end">>End date (inclusive)</param>
+		/// <returns></returns>
+		public static string[] GetUrlsForDateRange(CameraSpec cs, DateTime start, DateTime end)
+		{
+			List<string> URLs = new List<string>();
+			DirectoryInfo diRoot = new DirectoryInfo(TimelapseGlobals.ImageArchiveDirectoryBase + cs.id);
+			while (start.Date <= end.Date)
+			{
+				string dayPath = start.ToString("yyyy'/'MM'/'dd");
+				FileInfo fiBdl = new FileInfo(TimelapseGlobals.ImageArchiveDirectoryBase + cs.id + "/" + dayPath + ".bdl");
+				if (fiBdl.Exists)
+				{
+					List<string> fileNames = GetFileListSafer(fiBdl.FullName);
+					fileNames.Sort();
+					foreach (string fileName in fileNames)
+					{
+						DateTime imgDate = Util.GetTimestampFromBundleKey(fileName, out string tempF);
+						if (start <= imgDate && end >= imgDate)
+							URLs.Add(cs.id + "/" + dayPath + "/" + fileName + ".jpg");
+					}
+				}
+				start = start.Date.AddDays(1);
+			}
+			return URLs.ToArray();
 		}
 	}
 	public class NavigationException : Exception

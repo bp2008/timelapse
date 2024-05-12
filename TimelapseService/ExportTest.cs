@@ -15,6 +15,7 @@ namespace Timelapse
 		//private static int n = 0;
 		private static int fileNumber = 0;
 		private static HashSet<int> corruptFrames = new HashSet<int>();
+		private static object myLock = new object();
 		public static void Export1()
 		{
 			Thread thr = new Thread(() =>
@@ -59,6 +60,45 @@ namespace Timelapse
 			thr.Start();
 			// ffmpeg -r 15 -i "C:\Users\brpea\Source\Repos\timelapse\TimelapseService\bin\Debug\ExportTest\%06d.jpg" -vcodec libx264 -crf 18 -preset medium WeatherTimelapse.mp4
 		}
+		public static int Export2()
+		{
+			Thread thr = new Thread(() =>
+			{
+				lock (myLock)
+				{
+					if (fileNumber > 0)
+						return;
+					try
+					{
+						Directory.CreateDirectory(Globals.WritableDirectoryBase + "ExportTest");
+						CameraSpec cs = TimelapseWrapper.cfg.GetCameraSpec("frenchcreek");
+						ExportDate(cs, "2021/11/17");
+						ExportDate(cs, "2021/11/18");
+						ExportDate(cs, "2021/11/19");
+						ExportDate(cs, "2021/11/20");
+						ExportDate(cs, "2021/11/21");
+						ExportDate(cs, "2021/11/22");
+						ExportDate(cs, "2021/11/23");
+						ExportDate(cs, "2021/11/24");
+						ExportDate(cs, "2021/11/25");
+						ExportDate(cs, "2021/11/26");
+					}
+					catch (Exception ex)
+					{
+						Logger.Debug(ex);
+					}
+					finally
+					{
+						Console.WriteLine("Finished exporting images");
+					}
+				}
+			});
+			thr.IsBackground = true;
+			thr.Name = "ExportTest";
+			thr.Start();
+			// ffmpeg -r 15 -i "C:\Users\brpea\Source\Repos\timelapse\TimelapseService\bin\Debug\ExportTest\%06d.jpg" -vcodec libx264 -crf 18 -preset medium WeatherTimelapse.mp4
+			return fileNumber;
+		}
 
 		public static void ExportDate(CameraSpec cs, string date)
 		{
@@ -76,7 +116,7 @@ namespace Timelapse
 				//n++;
 				//if (n <= 114)
 				//	continue;
-				File.WriteAllBytes("ExportTest/" + (fileNumber++).ToString().PadLeft(6, '0') + ".jpg", jpeg_data);
+				File.WriteAllBytes(Globals.WritableDirectoryBase + "ExportTest/" + (fileNumber++).ToString().PadLeft(6, '0') + ".jpg", jpeg_data);
 			}
 		}
 	}

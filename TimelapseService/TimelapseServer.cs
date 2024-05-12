@@ -13,8 +13,8 @@ using System.Net;
 using System.Security.AccessControl;
 using BPUtil.SimpleHttp;
 using BPUtil;
-using turbojpegCLI;
 using BPUtil.MVC;
+using Newtonsoft.Json;
 
 namespace Timelapse
 {
@@ -23,8 +23,9 @@ namespace Timelapse
 		public static SessionManager sm = new SessionManager();
 		private static MVCMain mvcApi = new MVCMain(System.Reflection.Assembly.GetExecutingAssembly(), typeof(API.Handlers.AllCameras).Namespace);
 		private WebpackProxy webpackProxy = null;
-		public TimelapseServer(int port, int port_https)
-			: base(port, port_https)
+		public static bool VueDebug = true;
+		public TimelapseServer()
+			: base()
 		{
 			//Thread thr = new Thread(() =>
 			//{
@@ -74,7 +75,9 @@ namespace Timelapse
 			//thr.IsBackground = true;
 			//thr.Name = "VideoEncoder";
 			//thr.Start();
-			if (TimelapseWrapper.cfg.devMode)
+			MvcJson.SerializeObject = JsonConvert.SerializeObject;
+			MvcJson.DeserializeObject = JsonConvert.DeserializeObject;
+			if (VueDebug && TimelapseWrapper.cfg.devMode)
 			{
 				DirectoryInfo debugWWW = GetDebugWWW();
 				if (debugWWW != null)
@@ -97,55 +100,52 @@ namespace Timelapse
 		{
 			try
 			{
-				string requestedPageLower = p.requestedPage.ToLower();
+				string requestedPageLower = p.Request.Page.ToLower();
 
-				if (p.requestedPage == "errors")
+				if (requestedPageLower == "errors")
 				{
 					string errors = File.ReadAllText(Globals.ErrorFilePath);
-					p.writeSuccess();
-					p.outputStream.Write(HttpUtility.HtmlEncode(errors).Replace("\r\n", "<br/>").Replace("\r", "<br/>").Replace("\n", "<br/>"));
+					p.Response.FullResponseUTF8(HttpUtility.HtmlEncode(errors).Replace("\r\n", "<br/>").Replace("\r", "<br/>").Replace("\n", "<br/>"), "text/html");
 					return;
 				}
-				if (p.requestedPage == "error")
+				if (requestedPageLower == "error")
 				{
 					Logger.Debug("/error page loaded");
-					p.writeSuccess();
-					p.outputStream.Write("Error written to log");
+					p.Response.FullResponseUTF8("Error written to log", "text/html");
 					return;
 				}
-				if (p.requestedPage == "admin")
+				if (requestedPageLower == "admin")
 				{
-					p.writeRedirect("admin/main");
+					p.Response.Redirect("admin/main");
 					return;
 				}
 
-				if (p.requestedPage == "login")
+				if (requestedPageLower == "login")
 				{
 					LogOutUser(p, null);
 					return;
 				}
 
-				if (p.requestedPage == "testip")
+				if (requestedPageLower == "testip")
 				{
-					p.writeSuccess("text/plain; charset=utf-8");
-					p.outputStream.Write(p.RemoteIPAddressStr);
+					p.Response.FullResponseUTF8(p.RemoteIPAddressStr, "text/plain; charset=utf-8");
 					return;
 				}
 
-				Session s = sm.GetSession(p.requestCookies.GetValue("tlsess"), p.requestCookies.GetValue("tlauth"), p.GetParam("rawauth"));
+				Session s = sm.GetSession(p.Request.Cookies.GetValue("tlsess"), p.Request.Cookies.GetValue("tlauth"), p.Request.GetParam("rawauth"));
 				if (s != null && s.sid != null && s.sid.Length == 16)
-					p.responseCookies.Add("tlsess", s.sid, TimeSpan.FromMinutes(s.sessionLengthMinutes));
+					p.Response.Cookies.Add("tlsess", s.sid, TimeSpan.FromMinutes(s.sessionLengthMinutes));
 
-				if (p.requestedPage == "logout")
+				if (requestedPageLower == "logout")
 				{
 					LogOutUser(p, s);
 					return;
 				}
 
 
-				if (p.requestedPage.StartsWith("admin/"))
+				if (p.Request.Page.StartsWith("admin/"))
 				{
-					string adminPage = p.requestedPage == "admin" ? "" : p.requestedPage.Substring("admin/".Length);
+					string adminPage = p.Request.Page == "admin" ? "" : p.Request.Page.Substring("admin/".Length);
 					if (string.IsNullOrWhiteSpace(adminPage))
 						adminPage = "main";
 					int idxQueryStringStart = adminPage.IndexOf('?');
@@ -155,105 +155,107 @@ namespace Timelapse
 					Pages.Admin.AdminPage.HandleRequest(adminPage, p, s);
 					return;
 				}
-				else if (p.requestedPage == "Navigation" || p.requestedPage == "NavigationNextDay")
+				else if (p.Request.Page == "Navigation" || p.Request.Page == "NavigationNextDay")
 				{
 					if (HandlePublicServiceDisabled(p))
 						return;
-					CameraSpec cs = TimelapseWrapper.cfg.GetCameraSpec(p.GetParam("cam"));
+					CameraSpec cs = TimelapseWrapper.cfg.GetCameraSpec(p.Request.GetParam("cam"));
 					if (cs == null || cs.type != CameraType.FTP)
-						p.writeFailure("400 Bad Request");
+						p.Response.Simple("400 Bad Request");
 					else if (cs != null && !IpWhitelist.IsWhitelisted(p.RemoteIPAddressStr, cs.ipWhitelist))
-						p.writeFailure("403 Forbidden");
+						p.Response.Simple("403 Forbidden");
 					else
 					{
-						string path = p.GetParam("path");
-						p.writeSuccess();
+						string path = p.Request.GetParam("path");
 						try
 						{
-							if (p.requestedPage == "Navigation")
-								p.outputStream.Write(Navigation.GetNavHtml(cs, path));
+							if (p.Request.Page == "Navigation")
+								p.Response.FullResponseUTF8(Navigation.GetNavHtml(cs, path), "text/html; charset=utf-8");
 							else
-								p.outputStream.Write(Navigation.GetNavHtmlForNextDay(cs, path));
+								p.Response.FullResponseUTF8(Navigation.GetNavHtmlForNextDay(cs, path), "text/html; charset=utf-8");
 						}
 						catch (NavigationException)
 						{
-							p.outputStream.Write("Server busy. Please reload this page later.");
+							p.Response.FullResponseUTF8("Server busy. Please reload this page later.", "text/html; charset=utf-8");
 						}
 					}
 				}
-				else if (p.requestedPage == "TimeZoneList")
+				else if (p.Request.Page == "TimeZoneList")
 				{
 					if (HandlePublicServiceDisabled(p))
 						return;
-					p.writeSuccess();
-					p.outputStream.Write(Pages.TimeZoneList.GetHtml());
+					p.Response.FullResponseUTF8(Pages.TimeZoneList.GetHtml(), "text/html; charset=utf-8");
 				}
 				else if (requestedPageLower.StartsWith(TimelapseGlobals.ImageArchiveFolderNameLower + "/"))
 				{
-					p.writeFailure();
+					p.Response.Simple("404 Not Found");
 				}
-				else if (p.requestedPage == "GetFileListUrls")
+				else if (p.Request.Page == "GetFileListUrls")
 				{
 					if (HandlePublicServiceDisabled(p))
 						return;
-					CameraSpec cs = TimelapseWrapper.cfg.GetCameraSpec(p.GetParam("cam"));
+					CameraSpec cs = TimelapseWrapper.cfg.GetCameraSpec(p.Request.GetParam("cam"));
 					if (cs == null || cs.type != CameraType.FTP)
-						p.writeFailure("400 Bad Request");
+						p.Response.Simple("400 Bad Request");
 					else if (cs != null && !IpWhitelist.IsWhitelisted(p.RemoteIPAddressStr, cs.ipWhitelist))
-						p.writeFailure("403 Forbidden");
+						p.Response.Simple("403 Forbidden");
 					else
 					{
-						string path = p.GetParam("path");
+						string path = p.Request.GetParam("path");
 						try
 						{
 							string response = Navigation.GetFileListUrls(cs, path);
-							p.writeSuccess("text/plain");
-							p.outputStream.Write(response);
+							p.Response.FullResponseUTF8(response, "text/plain; charset=utf-8");
 						}
 						catch (NavigationException)
 						{
-							p.writeFailure("503 Service Unavailable");
-							p.outputStream.Write("");
+							p.Response.Simple("503 Service Unavailable");
 						}
 						catch (Exception ex)
 						{
 							Logger.Debug(ex);
-							p.writeFailure("500 Internal Server Error");
+							p.Response.Simple("500 Internal Server Error");
 						}
 					}
 				}
+				//else if (p.Request.Page == "Export2")
+				//{
+				//	int exportedFiles = ExportTest.Export2();
+				//	p.writeSuccess("text/plain");
+				//	p.outputStream.Write("Exported files: " + exportedFiles);
+				//}
 				else
 				{
-					if (p.requestedPage.StartsWith("TimelapseAPI/", StringComparison.OrdinalIgnoreCase))
+					if (p.Request.Page.StartsWith("TimelapseAPI/", StringComparison.OrdinalIgnoreCase))
 					{
-						mvcApi.ProcessRequest(p, p.requestedPage.Substring("TimelapseAPI/".Length));
+						mvcApi.ProcessRequest(p, p.Request.Page.Substring("TimelapseAPI/".Length));
 						return;
 					}
 
 					CameraSpec cs = null;
-					if (p.request_url.Segments.Length > 1)
-						cs = TimelapseWrapper.cfg.GetCameraSpec(p.request_url.Segments[1].Trim('/'));
+					if (p.Request.Url.Segments.Length > 1)
+						cs = TimelapseWrapper.cfg.GetCameraSpec(p.Request.Url.Segments[1].Trim('/'));
 					if (cs != null)
 					{
 						if (HandlePublicServiceDisabled(p))
 							return;
 
 						if (cs != null && !IpWhitelist.IsWhitelisted(p.RemoteIPAddressStr, cs.ipWhitelist))
-							p.writeFailure("403 Forbidden");
+							p.Response.Simple("403 Forbidden");
 						else
 						{
 
 							// This page is something involving a camera we have configured
-							if (p.request_url.Segments.Length == 2)
+							if (p.Request.Url.Segments.Length == 2)
 							{
 								if (cs.type == CameraType.ThirdPartyHosted)
-									p.writeFailure("400 Bad Request");
+									p.Response.Simple("400 Bad Request");
 								else
-									p.writeRedirect("Camera.html?cam=" + cs.id); // Redirect to the camera page for this camera
+									p.Response.Redirect("Camera.html?cam=" + cs.id); // Redirect to the camera page for this camera
 							}
-							else if (p.request_url.Segments.Length >= 3)
+							else if (p.Request.Url.Segments.Length >= 3)
 							{
-								if (p.request_url.Segments.Length == 3 && p.request_url.Segments[2] == "latest.jpg")
+								if (p.Request.Url.Segments.Length == 3 && p.Request.Url.Segments[2] == "latest.jpg")
 								{
 									if (cs.type == CameraType.ThirdPartyHosted)
 									{
@@ -264,13 +266,13 @@ namespace Timelapse
 										}
 										else
 										{
-											p.writeFailure("400 Bad Request");
+											p.Response.Simple("400 Bad Request");
 											return;
 										}
 									}
 									if (!CameraMaintenance.MaintainCamera(cs))
 									{
-										p.writeFailure("500 Internal Server Error");
+										p.Response.Simple("500 Internal Server Error");
 										return;
 									}
 									string latestImgTime;
@@ -282,7 +284,7 @@ namespace Timelapse
 									}
 									catch (NavigationException)
 									{
-										p.writeFailure("503 Service Unavailable");
+										p.Response.Simple("503 Service Unavailable");
 										return;
 									}
 									string path = cs.id + "/" + latestImagePathPart;
@@ -291,41 +293,39 @@ namespace Timelapse
 									FileInfo imgFile = new FileInfo(TimelapseGlobals.ImageArchiveDirectoryBase + path);
 									headers.Add(new KeyValuePair<string, string>("Content-Disposition", "inline; filename=\"" + cs.name + " " + imgFile.Name.Substring(0, imgFile.Name.Length - imgFile.Extension.Length) + ".jpg\""));
 
-									if (path == p.GetHeaderValue("if-none-match"))
+									if (path == p.Request.Headers.Get("if-none-match"))
 									{
-										p.writeSuccess("image/jpeg", -1, "304 Not Modified");
+										p.Response.Set("image/jpeg", null, "304 Not Modified");
 										return;
 									}
 									byte[] data = WebServerUtil.GetImageData(path);
-									p.writeSuccess("image/jpeg", data.Length, additionalHeaders: headers);
-									p.outputStream.Flush();
-									p.tcpStream.Write(data, 0, data.Length);
+									p.Response.FullResponseBytes(data, "image/jpeg");
+									headers.ForEach(h => p.Response.Headers[h.Key] = h.Value);
 								}
 								else
 								{
 									if (cs.type != CameraType.FTP)
 									{
-										p.writeFailure("400 Bad Request");
+										p.Response.Simple("400 Bad Request");
 										return;
 									}
 
-									List<KeyValuePair<string, string>> headers = WebServerUtil.GetCacheEtagHeaders(TimeSpan.FromDays(365), p.requestedPage);
-									FileInfo imgFile = new FileInfo(TimelapseGlobals.ImageArchiveDirectoryBase + p.requestedPage);
+									List<KeyValuePair<string, string>> headers = WebServerUtil.GetCacheEtagHeaders(TimeSpan.FromDays(365), p.Request.Page);
+									FileInfo imgFile = new FileInfo(TimelapseGlobals.ImageArchiveDirectoryBase + p.Request.Page);
 									headers.Add(new KeyValuePair<string, string>("Content-Disposition", "inline; filename=\"" + cs.name + " " + imgFile.Name.Substring(0, imgFile.Name.Length - imgFile.Extension.Length) + ".jpg\""));
 
-									if (p.requestedPage == p.GetHeaderValue("if-none-match"))
+									if (p.Request.Page == p.Request.Headers.Get("if-none-match"))
 									{
-										p.writeSuccess("image/jpeg", -1, "304 Not Modified");
+										p.Response.Set("image/jpeg", null, "304 Not Modified");
 										return;
 									}
-									byte[] data = WebServerUtil.GetImageData(p.requestedPage);
-									p.writeSuccess("image/jpeg", data.Length, additionalHeaders: headers);
-									p.outputStream.Flush();
-									p.tcpStream.Write(data, 0, data.Length);
+									byte[] data = WebServerUtil.GetImageData(p.Request.Page);
+									p.Response.FullResponseBytes(data, "image/jpeg");
+									headers.ForEach(h => p.Response.Headers[h.Key] = h.Value);
 								}
 							}
 							else
-								p.writeFailure();
+								p.Response.Simple("404 Not Found");
 						}
 					}
 					else
@@ -336,41 +336,49 @@ namespace Timelapse
 						if (debugWWW != null)
 							WWWDirectory = debugWWW;
 						string wwwDirectoryBase = WWWDirectory.FullName.Replace('\\', '/').TrimEnd('/') + '/';
-						string reqPage = p.requestedPage;
-						//if (reqPage == "")
-						//	reqPage = "Default.html";
+						string reqPage = p.Request.Page;
+						if (VueDebug && reqPage == "")
+							reqPage = "Default.html";
 						FileInfo fi = new FileInfo(wwwDirectoryBase + reqPage);
 						string targetFilePath = fi.FullName.Replace('\\', '/');
 						if (!targetFilePath.StartsWith(wwwDirectoryBase) || targetFilePath.Contains("../"))
 						{
 							if (WebServerUtil.HandleAdminConfiguredRedirect(p))
 								return;
-							p.writeFailure("400 Bad Request");
+							p.Response.Simple("400 Bad Request");
 							return;
 						}
-						//if (webpackProxy != null)
-						//{
-						//	// Handle hot module reload provided by webpack dev server.
-						//	switch (fi.Extension.ToLower())
-						//	{
-						//		case ".js":
-						//		case ".map":
-						//		case ".css":
-						//		case ".json":
-						//			webpackProxy.Proxy(p);
-						//			return;
-						//	}
-						//}
+						if (webpackProxy != null)
+						{
+							// Handle hot module reload provided by webpack dev server.
+							switch (fi.Extension.ToLower())
+							{
+								case ".js":
+								case ".map":
+								case ".css":
+								case ".json":
+									webpackProxy.Proxy(p);
+									return;
+							}
+						}
 						if (!fi.Exists)
 						{
 							if (WebServerUtil.HandleAdminConfiguredRedirect(p))
 								return;
-							//fi = new FileInfo(wwwDirectoryBase + "Default.html");
-							//if (!fi.Exists)
-							//{
-							p.writeFailure("404 Not Found");
-							return;
-							//}
+							if (VueDebug)
+							{
+								fi = new FileInfo(wwwDirectoryBase + "Default.html");
+								if (!fi.Exists)
+								{
+									p.Response.Simple("404 Not Found");
+									return;
+								}
+							}
+							else
+							{
+								p.Response.Simple("404 Not Found");
+								return;
+							}
 						}
 
 						if ((fi.Extension == ".html" || fi.Extension == ".htm") && fi.Length < 256000)
@@ -383,18 +391,18 @@ namespace Timelapse
 								if (HandlePublicServiceDisabled(p))
 									return;
 
-								string camId = p.GetParam("cam");
+								string camId = p.Request.GetParam("cam");
 								cs = TimelapseWrapper.cfg.GetCameraSpec(camId);
 
 								if (cs == null || cs.type == CameraType.ThirdPartyHosted || !CameraMaintenance.MaintainCamera(cs))
 								{
-									p.writeFailure("400 Bad Request");
+									p.Response.Simple("400 Bad Request");
 									return;
 								}
 
 								if (cs != null && !IpWhitelist.IsWhitelisted(p.RemoteIPAddressStr, cs.ipWhitelist))
 								{
-									p.writeFailure("403 Forbidden");
+									p.Response.Simple("403 Forbidden");
 									return;
 								}
 
@@ -439,27 +447,29 @@ namespace Timelapse
 							{
 								Logger.Debug(ex);
 							}
-							p.writeSuccess(Mime.GetMimeType(fi.Extension));
-							p.outputStream.Write(html);
-							p.outputStream.Flush();
+							p.Response.FullResponseUTF8(html, Mime.GetMimeType(fi.Extension));
 						}
 						else
 						{
 							string mime = Mime.GetMimeType(fi.Extension);
-							if (p.requestedPage.StartsWith(".well-known/acme-challenge/"))
+							if (p.Request.Page.StartsWith(".well-known/acme-challenge/"))
 								mime = "text/plain";
-							if (fi.LastWriteTimeUtc.ToString("R") == p.GetHeaderValue("if-modified-since"))
+							if (fi.LastWriteTimeUtc.ToString("R") == p.Request.Headers.Get("if-modified-since"))
 							{
-								p.writeSuccess(mime, -1, "304 Not Modified");
+								p.Response.Set(mime, null, "304 Not Modified");
 								return;
 							}
-							p.writeSuccess(mime, fi.Length, additionalHeaders: WebServerUtil.GetCacheLastModifiedHeaders(TimeSpan.FromHours(1), fi.LastWriteTimeUtc));
-							p.outputStream.Flush();
-							using (FileStream fs = fi.OpenRead())
+							p.Response.StaticFile(fi.FullName, new StaticFileOptions()
 							{
-								fs.CopyTo(p.tcpStream);
-							}
-							p.tcpStream.Flush();
+								ContentTypeOverride = mime
+							});
+							//p.writeSuccess(mime, fi.Length, additionalHeaders: WebServerUtil.GetCacheLastModifiedHeaders(TimeSpan.FromHours(1), fi.LastWriteTimeUtc));
+							//p.outputStream.Flush();
+							//using (FileStream fs = fi.OpenRead())
+							//{
+							//	fs.CopyTo(p.tcpStream);
+							//}
+							//p.tcpStream.Flush();
 						}
 						#endregion
 					}
@@ -474,7 +484,7 @@ namespace Timelapse
 
 		private DirectoryInfo GetDebugWWW()
 		{
-			if (!string.IsNullOrWhiteSpace(TimelapseWrapper.cfg.debugWWWDir))
+			if (TimelapseWrapper.cfg.devMode && !string.IsNullOrWhiteSpace(TimelapseWrapper.cfg.debugWWWDir))
 			{
 				DirectoryInfo di = new DirectoryInfo(TimelapseWrapper.cfg.debugWWWDir);
 				if (di.Exists)
@@ -487,7 +497,7 @@ namespace Timelapse
 		{
 			if (!TimelapseWrapper.cfg.options.enabled)
 			{
-				p.writeFailure("503 Service Unavailable");
+				p.Response.Simple("503 Service Unavailable");
 				return true;
 			}
 			return false;
@@ -497,53 +507,48 @@ namespace Timelapse
 		{
 			if (s != null)
 				sm.RemoveSession(s.sid);
-			p.responseCookies.Add("tlsess", "", TimeSpan.Zero);
-			p.responseCookies.Add("tlauth", "", TimeSpan.Zero);
-			p.writeSuccess("text/html");
-			p.outputStream.Write(Login.GetString());
+			p.Response.Cookies.Add("tlsess", "", TimeSpan.Zero);
+			p.Response.Cookies.Add("tlauth", "", TimeSpan.Zero);
+			p.Response.FullResponseUTF8(Login.GetString(), "text/html");
 		}
 
-		public override void handlePOSTRequest(HttpProcessor p, StreamReader inputData)
+		public override void handlePOSTRequest(HttpProcessor p)
 		{
 			try
 			{
-				Session s = sm.GetSession(p.requestCookies.GetValue("tlsess"), p.requestCookies.GetValue("tlauth"));
+				Session s = sm.GetSession(p.Request.Cookies.GetValue("tlsess"), p.Request.Cookies.GetValue("tlauth"));
 				if (s != null && s.permission == 100)
-					p.responseCookies.Add("tlsess", s.sid, TimeSpan.FromMinutes(s.sessionLengthMinutes));
+					p.Response.Cookies.Add("tlsess", s.sid, TimeSpan.FromMinutes(s.sessionLengthMinutes));
 				else
 				{
-					p.writeFailure("403 Forbidden");
+					p.Response.Simple("403 Forbidden");
 					return;
 				}
 
-				string requestedPage = p.request_url.AbsolutePath.TrimStart('/');
+				string requestedPage = p.Request.Url.AbsolutePath.TrimStart('/');
 				if (requestedPage == "admin/saveitem")
 				{
 					string result = TimelapseWrapper.cfg.SaveItem(p);
-					p.writeSuccess("text/plain");
-					p.outputStream.Write(HttpUtility.HtmlEncode(result));
+					p.Response.FullResponseUTF8(HttpUtility.HtmlEncode(result), "text/plain");
 				}
 				else if (requestedPage == "admin/deleteitems")
 				{
 					string result = TimelapseWrapper.cfg.DeleteItems(p);
-					p.writeSuccess("text/plain");
-					p.outputStream.Write(HttpUtility.HtmlEncode(result));
+					p.Response.FullResponseUTF8(HttpUtility.HtmlEncode(result), "text/plain");
 				}
 				else if (requestedPage == "admin/reordercam")
 				{
 					string result = TimelapseWrapper.cfg.ReorderCam(p);
-					p.writeSuccess("text/plain");
-					p.outputStream.Write(HttpUtility.HtmlEncode(result));
+					p.Response.FullResponseUTF8(HttpUtility.HtmlEncode(result), "text/plain");
 				}
 				else if (requestedPage == "admin/savelist")
 				{
 					string result = Pages.Admin.AdminPage.HandleSaveList(p, s);
-					p.writeSuccess("text/plain");
-					p.outputStream.Write(HttpUtility.HtmlEncode(result));
+					p.Response.FullResponseUTF8(HttpUtility.HtmlEncode(result), "text/plain");
 				}
 				else
 				{
-					if (mvcApi.ProcessRequest(p, p.requestedPage) || p.responseWritten)
+					if (mvcApi.ProcessRequest(p, p.Request.Page) || p.Response.ResponseHeaderWritten)
 						return;
 				}
 			}
@@ -560,13 +565,13 @@ namespace Timelapse
 		{
 			return true;
 		}
-
 		/// <summary>
 		/// This method must return true for the <see cref="XForwardedForHeader"/> and <see cref="XRealIPHeader"/> flags to be honored.  This method should only return true if the provided remote IP address is trusted to provide the related headers.
 		/// </summary>
+		/// <param name="p"></param>
 		/// <param name="remoteIpAddress"></param>
 		/// <returns></returns>
-		public override bool IsTrustedProxyServer(IPAddress remoteIpAddress)
+		public override bool IsTrustedProxyServer(HttpProcessor p, IPAddress remoteIpAddress)
 		{
 			if (string.IsNullOrWhiteSpace(TimelapseWrapper.cfg.options.TrustedProxyServers))
 				return false;

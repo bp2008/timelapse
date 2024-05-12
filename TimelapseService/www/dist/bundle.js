@@ -15153,8 +15153,9 @@ window.Util = Util;
 router.onReady(function () {
 	var matchedComponents = router.getMatchedComponents();
 
-	if (matchedComponents.length < 1) window.location.replace(appContext.appPath + "404.html");
-
+	if (matchedComponents.length < 1) {
+		//window.location.replace(appContext.appPath + "404.html");
+	}
 	myApp.$mount('#app');
 });
 

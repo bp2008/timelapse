@@ -10,7 +10,7 @@
     <AppDesignerFolder>Properties</AppDesignerFolder>
     <RootNamespace>Timelapse</RootNamespace>
     <AssemblyName>TimelapseService</AssemblyName>
-    <TargetFrameworkVersion>v4.6.2</TargetFrameworkVersion>
+    <TargetFrameworkVersion>v4.8.1</TargetFrameworkVersion>
     <TargetFrameworkProfile>
     </TargetFrameworkProfile>
     <FileAlignment>512</FileAlignment>
@@ -40,8 +40,24 @@
     <WarningLevel>4</WarningLevel>
     <Prefer32Bit>false</Prefer32Bit>
   </PropertyGroup>
-  <PropertyGroup>
-    <ApplicationManifest>app.manifest</ApplicationManifest>
+  <PropertyGroup />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)' == 'Debug|x64'">
+    <DebugSymbols>true</DebugSymbols>
+    <OutputPath>bin\x64\Debug\</OutputPath>
+    <DefineConstants>DEBUG;TRACE</DefineConstants>
+    <DebugType>full</DebugType>
+    <PlatformTarget>x64</PlatformTarget>
+    <LangVersion>7.3</LangVersion>
+    <ErrorReport>prompt</ErrorReport>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)' == 'Release|x64'">
+    <OutputPath>bin\x64\Release\</OutputPath>
+    <DefineConstants>TRACE</DefineConstants>
+    <Optimize>true</Optimize>
+    <DebugType>pdbonly</DebugType>
+    <PlatformTarget>x64</PlatformTarget>
+    <LangVersion>7.3</LangVersion>
+    <ErrorReport>prompt</ErrorReport>
   </PropertyGroup>
   <ItemGroup>
     <Reference Include="Ionic.Zip, Version=1.9.1.8, Culture=neutral, PublicKeyToken=edbe51ad942a3f5c, processorArchitecture=MSIL">
@@ -51,12 +67,28 @@
     <Reference Include="IPAddressRange, Version=4.2.0.0, Culture=neutral, PublicKeyToken=578e3c3d17e7c751, processorArchitecture=MSIL">
       <HintPath>..\packages\IPAddressRange.4.2.0\lib\net45\IPAddressRange.dll</HintPath>
     </Reference>
-    <Reference Include="Newtonsoft.Json, Version=12.0.0.0, Culture=neutral, PublicKeyToken=30ad4fe6b2a6aeed, processorArchitecture=MSIL">
-      <HintPath>..\packages\Newtonsoft.Json.12.0.1\lib\net45\Newtonsoft.Json.dll</HintPath>
+    <Reference Include="MozJpegSharp, Version=3.0.0.0, Culture=neutral, processorArchitecture=MSIL">
+      <HintPath>..\packages\MozJpegSharp.Core.3.0.8\lib\net461\MozJpegSharp.dll</HintPath>
+    </Reference>
+    <Reference Include="Newtonsoft.Json, Version=13.0.0.0, Culture=neutral, PublicKeyToken=30ad4fe6b2a6aeed, processorArchitecture=MSIL">
+      <HintPath>..\packages\Newtonsoft.Json.13.0.3\lib\net45\Newtonsoft.Json.dll</HintPath>
     </Reference>
     <Reference Include="System" />
+    <Reference Include="System.Buffers, Version=4.0.3.0, Culture=neutral, PublicKeyToken=cc7b13ffcd2ddd51, processorArchitecture=MSIL">
+      <HintPath>..\packages\System.Buffers.4.5.1\lib\net461\System.Buffers.dll</HintPath>
+    </Reference>
     <Reference Include="System.Core" />
     <Reference Include="System.Drawing" />
+    <Reference Include="System.Memory, Version=4.0.1.2, Culture=neutral, PublicKeyToken=cc7b13ffcd2ddd51, processorArchitecture=MSIL">
+      <HintPath>..\packages\System.Memory.4.5.5\lib\net461\System.Memory.dll</HintPath>
+    </Reference>
+    <Reference Include="System.Numerics" />
+    <Reference Include="System.Numerics.Vectors, Version=4.1.4.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a, processorArchitecture=MSIL">
+      <HintPath>..\packages\System.Numerics.Vectors.4.5.0\lib\net46\System.Numerics.Vectors.dll</HintPath>
+    </Reference>
+    <Reference Include="System.Runtime.CompilerServices.Unsafe, Version=4.0.4.1, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a, processorArchitecture=MSIL">
+      <HintPath>..\packages\System.Runtime.CompilerServices.Unsafe.4.5.3\lib\net461\System.Runtime.CompilerServices.Unsafe.dll</HintPath>
+    </Reference>
     <Reference Include="System.Web" />
     <Reference Include="System.Windows.Forms" />
     <Reference Include="System.Xml.Linq" />
@@ -69,6 +101,7 @@
   <ItemGroup>
     <Compile Include="API\APIResponse.cs" />
     <Compile Include="API\Handlers\AllCameras.cs" />
+    <Compile Include="API\Handlers\MP4.cs" />
     <Compile Include="API\Handlers\Image.cs" />
     <Compile Include="API\TimelapseController.cs" />
     <Compile Include="CameraMaintenance.cs" />
@@ -115,7 +148,6 @@
   <ItemGroup>
     <None Include=".babelrc" />
     <None Include="app.config" />
-    <None Include="app.manifest" />
     <None Include="package.json" />
     <None Include="packages.config" />
     <None Include="www\jsconfig.json" />
@@ -140,10 +172,6 @@
     <ProjectReference Include="..\..\BPUtil\BPUtil\BPUtil.csproj">
       <Project>{A4981D8D-DEBF-4B34-B9CE-FF25520A02B7}</Project>
       <Name>BPUtil</Name>
-    </ProjectReference>
-    <ProjectReference Include="..\..\turbojpegCLI\turbojpegCLI\turbojpegCLI\turbojpegCLI.vcxproj">
-      <Project>{53b9b82c-fa36-4aaa-a20a-4c10ec72dbed}</Project>
-      <Name>turbojpegCLI</Name>
     </ProjectReference>
   </ItemGroup>
   <ItemGroup>
@@ -211,11 +239,43 @@
   <PropertyGroup>
     <PostBuildEvent>cd "$(ProjectDir)"
 node "$(ProjectDir)node_modules\webpack\bin\webpack"
+
 xcopy "$(ProjectDir)www" "$(TargetDir)www" /E /C /R /Y /I /Q
+xcopy "$(ProjectDir)www" "$(SolutionDir)$(ConfigurationName)\www" /E /C /R /Y /I /Q
+
 copy /Y /B "$(SolutionDir)$(ConfigurationName)-$(PlatformName)\msvcp140.dll" "$(TargetDir)msvcp140.dll"
+copy /Y /B "$(SolutionDir)$(ConfigurationName)-$(PlatformName)\msvcp140.dll" "$(SolutionDir)$(ConfigurationName)\msvcp140.dll"
+
 copy /Y /B "$(SolutionDir)$(ConfigurationName)-$(PlatformName)\vcruntime140.dll" "$(TargetDir)vcruntime140.dll"
-copy /Y /B "$(SolutionDir)$(ConfigurationName)-$(PlatformName)\turbojpeg.dll" "$(TargetDir)turbojpeg.dll"
-copy /Y /B "$(TargetDir)$(TargetName)$(TargetExt)" "$(SolutionDir)Release\$(TargetName)$(TargetExt)"</PostBuildEvent>
+copy /Y /B "$(SolutionDir)$(ConfigurationName)-$(PlatformName)\vcruntime140.dll" "$(SolutionDir)$(ConfigurationName)\vcruntime140.dll"
+
+xcopy "$(SolutionDir)packages\MozJpegSharp.NativeAssets.0.20220815.4\runtimes" "$(TargetDir)runtimes" /E /C /R /Y /I /Q
+xcopy "$(SolutionDir)packages\MozJpegSharp.NativeAssets.0.20220815.4\runtimes" "$(SolutionDir)$(ConfigurationName)\runtimes" /E /C /R /Y /I /Q
+
+xcopy "$(SolutionDir)Release-$(PlatformName)" "$(SolutionDir)Release" /E /C /R /Y /I /Q
+
+copy /Y /B "$(TargetDir)$(TargetName)$(TargetExt)" "$(SolutionDir)Release\$(TargetName)$(TargetExt)"
+
+copy /Y /B "$(TargetDir)\BouncyCastle.Cryptography.dll" "$(SolutionDir)$(ConfigurationName)\BouncyCastle.Cryptography.dll"
+copy /Y /B "$(TargetDir)\BPUtil.dll" "$(SolutionDir)$(ConfigurationName)\BPUtil.dll"
+copy /Y /B "$(TargetDir)\BPUtil.pdb" "$(SolutionDir)$(ConfigurationName)\BPUtil.pdb"
+copy /Y /B "$(TargetDir)\Ionic.Zip.dll" "$(SolutionDir)$(ConfigurationName)\Ionic.Zip.dll"
+copy /Y /B "$(TargetDir)\IPAddressRange.dll" "$(SolutionDir)$(ConfigurationName)\IPAddressRange.dll"
+copy /Y /B "$(TargetDir)\MozJpegSharp.dll" "$(SolutionDir)$(ConfigurationName)\MozJpegSharp.dll"
+copy /Y /B "$(TargetDir)\MozJpegSharp.pdb" "$(SolutionDir)$(ConfigurationName)\MozJpegSharp.pdb"
+copy /Y /B "$(TargetDir)\Newtonsoft.Json.dll" "$(SolutionDir)$(ConfigurationName)\Newtonsoft.Json.dll"
+copy /Y /B "$(TargetDir)\SharpMp4Parser.dll" "$(SolutionDir)$(ConfigurationName)\SharpMp4Parser.dll"
+copy /Y /B "$(TargetDir)\System.Buffers.dll" "$(SolutionDir)$(ConfigurationName)\System.Buffers.dll"
+copy /Y /B "$(TargetDir)\System.Memory.dll" "$(SolutionDir)$(ConfigurationName)\System.Memory.dll"
+copy /Y /B "$(TargetDir)\System.Numerics.Vectors.dll" "$(SolutionDir)$(ConfigurationName)\System.Numerics.Vectors.dll"
+copy /Y /B "$(TargetDir)\System.Runtime.CompilerServices.Unsafe.dll" "$(SolutionDir)$(ConfigurationName)\System.Runtime.CompilerServices.Unsafe.dll"
+copy /Y /B "$(TargetDir)\" "$(SolutionDir)$(ConfigurationName)\"
+copy /Y /B "$(TargetDir)\" "$(SolutionDir)$(ConfigurationName)\"
+
+</PostBuildEvent>
+  </PropertyGroup>
+  <PropertyGroup>
+    <PreBuildEvent>rmdir "$(SolutionDir)$(ConfigurationName)" /S /Q</PreBuildEvent>
   </PropertyGroup>
   <!-- To modify your build process, add your task inside one of the targets below and uncomment it. 
        Other similar extension points exist, see Microsoft.Common.targets.
