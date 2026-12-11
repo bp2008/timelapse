@@ -253,8 +253,10 @@ xcopy "$(SolutionDir)packages\MozJpegSharp.NativeAssets.0.20220815.4\runtimes" "
 xcopy "$(SolutionDir)packages\MozJpegSharp.NativeAssets.0.20220815.4\runtimes" "$(SolutionDir)$(ConfigurationName)\runtimes" /E /C /R /Y /I /Q
 
 xcopy "$(SolutionDir)Release-$(PlatformName)" "$(SolutionDir)Release" /E /C /R /Y /I /Q
+xcopy "$(SolutionDir)Release-$(PlatformName)" "$(TargetDir)" /E /C /R /Y /I /Q
 
 copy /Y /B "$(TargetDir)$(TargetName)$(TargetExt)" "$(SolutionDir)Release\$(TargetName)$(TargetExt)"
+copy /Y /B "$(TargetDir)$(TargetName).pdb" "$(SolutionDir)Release\$(TargetName).pdb"
 
 copy /Y /B "$(TargetDir)\BouncyCastle.Cryptography.dll" "$(SolutionDir)$(ConfigurationName)\BouncyCastle.Cryptography.dll"
 copy /Y /B "$(TargetDir)\BPUtil.dll" "$(SolutionDir)$(ConfigurationName)\BPUtil.dll"
@@ -269,8 +271,6 @@ copy /Y /B "$(TargetDir)\System.Buffers.dll" "$(SolutionDir)$(ConfigurationName)
 copy /Y /B "$(TargetDir)\System.Memory.dll" "$(SolutionDir)$(ConfigurationName)\System.Memory.dll"
 copy /Y /B "$(TargetDir)\System.Numerics.Vectors.dll" "$(SolutionDir)$(ConfigurationName)\System.Numerics.Vectors.dll"
 copy /Y /B "$(TargetDir)\System.Runtime.CompilerServices.Unsafe.dll" "$(SolutionDir)$(ConfigurationName)\System.Runtime.CompilerServices.Unsafe.dll"
-copy /Y /B "$(TargetDir)\" "$(SolutionDir)$(ConfigurationName)\"
-copy /Y /B "$(TargetDir)\" "$(SolutionDir)$(ConfigurationName)\"
 
 </PostBuildEvent>
   </PropertyGroup>

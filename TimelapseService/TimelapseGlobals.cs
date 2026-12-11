@@ -64,6 +64,6 @@ namespace Timelapse
 				return imageArchiveFolderNameLower;
 			}
 		}
-		public static string Version = "0.9";
+		public static string Version = "0.10";
 	}
 }
