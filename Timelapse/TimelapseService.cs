@@ -1,0 +1,132 @@
+using System;
+using System.Collections.Generic;
+using BPUtil;
+using Timelapse.Config;
+using Timelapse.Ingest;
+using Timelapse.Storage;
+using Timelapse.Web;
+
+namespace Timelapse
+{
+	/// <summary>
+	/// The Timelapse service: loads settings, then runs the archive, the ingestor, the public web server and the admin console.
+	/// On Windows this is a Windows Service; on Linux, BPUtil's <see cref="AppInit"/> calls OnStart/OnStop (under systemd or interactively).
+	/// </summary>
+	public partial class TimelapseService
+#if !LINUX
+		: System.ServiceProcess.ServiceBase
+#endif
+	{
+		public const string Name = "Timelapse";
+		private ArchiveManager archives;
+		private Ingestor ingestor;
+		private PublicServer publicServer;
+		private AdminServer adminServer;
+		private Ftp.FtpServer ftpServer;
+
+		public TimelapseService()
+		{
+#if !LINUX
+			ServiceName = Name;
+			CanStop = true;
+			CanShutdown = true;
+#endif
+		}
+
+#if LINUX
+		protected void OnStart(string[] args)
+#else
+		protected override void OnStart(string[] args)
+#endif
+		{
+			StartServices();
+		}
+
+#if LINUX
+		protected void OnStop()
+#else
+		protected override void OnStop()
+#endif
+		{
+			StopServices();
+		}
+
+#if !LINUX
+		protected override void OnShutdown()
+		{
+			StopServices();
+		}
+#endif
+
+		/// <summary>Starts everything.  Throws if the settings file is invalid.</summary>
+		public void StartServices()
+		{
+			Logger.Info("Timelapse " + Globals.AssemblyVersion + " starting.  Data directory: " + AppPaths.DataDir);
+			RuntimeConfig rc = SettingsStore.Load();
+			if (!Certificates.IsConfigured)
+				Certificates.EnsureSelfSigned();
+
+			archives = new ArchiveManager(rc);
+			archives.Start();
+			ingestor = new Ingestor(archives);
+			ingestor.Start();
+
+			CameraQueries queries = new CameraQueries(archives);
+			BPUtil.SimpleHttp.ICertificateSelector certs = Certificates.CreateSelector();
+
+			publicServer = new PublicServer(certs, queries, new StaticAssets("www/"));
+			publicServer.SocketBound += (sender, msg) => Logger.Info("Public site: " + msg);
+			publicServer.ApplyBindings(rc.Settings.Server);
+
+			adminServer = new AdminServer(certs, queries, archives, ingestor, new StaticAssets("admin/"));
+			adminServer.SocketBound += (sender, msg) => Logger.Info("Admin console: " + msg);
+			adminServer.ApplyBindings(rc.Settings.Server);
+
+			ftpServer = new Ftp.FtpServer(ingestor, certs);
+			ftpServer.Start();
+			adminServer.Ftp = ftpServer;
+
+			SettingsStore.Changed += OnSettingsChanged;
+
+			foreach (string line in DescribeEndpoints(rc))
+				Logger.Info(line);
+		}
+
+		private void OnSettingsChanged(RuntimeConfig rc)
+		{
+			archives?.Sync(rc);
+			ingestor?.Wake();
+			ftpServer?.ApplySettings(rc);
+		}
+
+		/// <summary>Stops everything.</summary>
+		public void StopServices()
+		{
+			SettingsStore.Changed -= OnSettingsChanged;
+			try { publicServer?.Stop(); } catch (Exception ex) { Logger.Debug(ex); }
+			try { adminServer?.Stop(); } catch (Exception ex) { Logger.Debug(ex); }
+			try { ftpServer?.Stop(); } catch (Exception ex) { Logger.Debug(ex); }
+			try { ingestor?.Stop(); } catch (Exception ex) { Logger.Debug(ex); }
+			try { archives?.Stop(); } catch (Exception ex) { Logger.Debug(ex); }
+			Logger.Info("Timelapse stopped.");
+		}
+
+		/// <summary>Human-readable lines describing where the service listens.</summary>
+		public static List<string> DescribeEndpoints(RuntimeConfig rc)
+		{
+			ServerSettings s = rc.Settings.Server;
+			List<string> lines = new List<string>();
+			if (s.HttpPort > 0)
+				lines.Add("Public site (HTTP):  http://localhost:" + s.HttpPort + "/");
+			if (s.HttpsPort > 0)
+				lines.Add("Public site (HTTPS): https://localhost:" + s.HttpsPort + "/");
+			if (s.AdminHttpsPort > 0)
+				lines.Add("Admin console:       https://localhost:" + s.AdminHttpsPort + "/  (TLS only; allowed from " + string.Join(", ", s.AdminAllowedIpRanges) + ")");
+			Config.FtpSettings f = rc.Settings.Ftp;
+			lines.Add(f.Enabled
+				? "FTP uploads:         port " + f.Port + ", passive ports " + f.PassivePortFirst + "-" + f.PassivePortLast + ", TLS " + f.TlsMode
+				: "FTP uploads:         built-in FTP server disabled (enable it in the admin console)");
+			return lines;
+		}
+	}
+}

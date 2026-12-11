@@ -1,0 +1,12 @@
+<Solution>
+  <Folder Name="/Solution Items/">
+    <File Path=".gitignore" />
+    <File Path="LICENSE" />
+    <File Path="README.md" />
+    <File Path="docs/VIDEO-EXPORT.md" />
+    <File Path="publish.ps1" />
+  </Folder>
+  <Project Path="../BPUtil/BPUtil/BPUtil.csproj" />
+  <Project Path="Timelapse/Timelapse.csproj" />
+  <Project Path="Timelapse.Tests/Timelapse.Tests.csproj" />
+</Solution>

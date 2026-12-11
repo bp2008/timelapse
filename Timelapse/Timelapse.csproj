@@ -1,0 +1,58 @@
+<Project Sdk="Microsoft.NET.Sdk">
+	<PropertyGroup>
+		<!-- Multi-targeting: the first TFM produces the Windows build (service + Service Manager GUI),
+		     the second produces the cross-platform headless build used on Linux. -->
+		<TargetFrameworks>net10.0-windows7.0;net10.0</TargetFrameworks>
+		<Nullable>disable</Nullable>
+		<ImplicitUsings>disable</ImplicitUsings>
+		<LangVersion>latest</LangVersion>
+		<RootNamespace>Timelapse</RootNamespace>
+		<AssemblyName>Timelapse</AssemblyName>
+		<Version>1.0</Version>
+		<FileVersion>1.0</FileVersion>
+		<AssemblyVersion>1.0</AssemblyVersion>
+		<Product>Timelapse</Product>
+		<Description>Archives and serves images uploaded by IP cameras.</Description>
+		<NeutralLanguage>en-US</NeutralLanguage>
+		<InvariantGlobalization>false</InvariantGlobalization>
+		<!-- Single-file publishing (framework-dependent by default; see publish.ps1). -->
+		<PublishSingleFile>true</PublishSingleFile>
+		<SelfContained>false</SelfContained>
+		<IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+		<DebugType>embedded</DebugType>
+		<GenerateDocumentationFile>false</GenerateDocumentationFile>
+		<NoWarn>$(NoWarn);CA1416;WFO1000</NoWarn>
+		<TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+	</PropertyGroup>
+
+	<!-- Windows build: WinForms Service Manager GUI when run interactively, Windows Service otherwise. -->
+	<PropertyGroup Condition="'$(TargetFramework)' == 'net10.0-windows7.0'">
+		<OutputType>WinExe</OutputType>
+		<UseWindowsForms>true</UseWindowsForms>
+	</PropertyGroup>
+
+	<!-- Cross-platform (Linux) build: headless console app managed by systemd. -->
+	<PropertyGroup Condition="'$(TargetFramework)' == 'net10.0'">
+		<OutputType>Exe</OutputType>
+		<DefineConstants>$(DefineConstants);LINUX</DefineConstants>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<InternalsVisibleTo Include="Timelapse.Tests" />
+	</ItemGroup>
+
+	<!-- Web clients are embedded into the assembly so the app is a single file. -->
+	<ItemGroup>
+		<EmbeddedResource Include="wwwroot\**\*" LogicalName="www/%(RecursiveDir)%(Filename)%(Extension)" WithCulture="false" />
+		<EmbeddedResource Include="adminroot\**\*" LogicalName="admin/%(RecursiveDir)%(Filename)%(Extension)" WithCulture="false" />
+	</ItemGroup>
+
+	<!-- The Windows-only service class is only compiled for the Windows build. -->
+	<ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">
+		<Compile Remove="WindowsOnly\**" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<ProjectReference Include="..\..\BPUtil\BPUtil\BPUtil.csproj" />
+	</ItemGroup>
+</Project>

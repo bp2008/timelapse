@@ -1,0 +1,723 @@
+// Camera viewer: one camera's archive, with a day timeline, calendar, zoom/pan, and timelapse playback that continues
+// across days and then follows new images live.
+import {
+	el, icon, iconButton, getJSON, HttpError, imageUrl, toast, sleep, clamp,
+	formatDate, formatDateShort, formatTime, formatTimeShort, formatTemp, relativeAge, dayKey, dayOf, secondsOf,
+} from './util.js';
+import { ZoomPan } from './zoom.js';
+import { Timeline } from './timeline.js';
+import { Calendar } from './calendar.js';
+
+const SPEEDS = [0.5, 1, 2, 5, 10, 20, 30]; // frames per second
+const LIVE_POLL_MS = 30000;
+const DECODED_BUDGET = 600 * 1024 * 1024; // approximate memory for decoded frames kept ready
+
+export function showViewer(root, cameraId) {
+	document.body.classList.add('page-viewer');
+	new Viewer(root, cameraId).init();
+}
+
+/**
+ * Loads and decodes frames ahead of time with bounded concurrency and memory.  Decoded <img> elements are swapped into the
+ * page directly, so showing a preloaded frame never flickers or re-decodes.
+ */
+class FrameLoader {
+	constructor(cameraId) {
+		this.cameraId = cameraId;
+		this.entries = new Map(); // ts -> entry, in LRU order
+		this.queue = [];
+		this.active = 0;
+		this.concurrency = 6;
+		this.max = 40;
+		this.pinned = null;
+	}
+
+	load(ts, priority) {
+		let e = this.entries.get(ts);
+		if (e) {
+			this.entries.delete(ts);
+			this.entries.set(ts, e);
+			if (priority && e.state === 'queued') {
+				const qi = this.queue.indexOf(e);
+				if (qi > 0) { this.queue.splice(qi, 1); this.queue.unshift(e); }
+			}
+			return e.promise;
+		}
+		e = { ts, state: 'queued', img: null };
+		e.promise = new Promise(resolve => { e.resolve = resolve; });
+		this.entries.set(ts, e);
+		if (priority) this.queue.unshift(e); else this.queue.push(e);
+		this.pump();
+		this.evict();
+		return e.promise;
+	}
+
+	isReady(ts) {
+		const e = this.entries.get(ts);
+		return !!e && e.state === 'done';
+	}
+
+	/** Forgets queued (not yet started) requests except those listed. */
+	prune(keep) {
+		this.queue = this.queue.filter(e => {
+			if (keep.has(e.ts)) return true;
+			this.entries.delete(e.ts);
+			e.resolve(null);
+			return false;
+		});
+	}
+
+	pump() {
+		while (this.active < this.concurrency && this.queue.length) {
+			const e = this.queue.shift();
+			if (this.entries.get(e.ts) !== e) continue;
+			this.start(e);
+		}
+	}
+
+	start(e) {
+		this.active++;
+		e.state = 'loading';
+		const img = new Image();
+		img.decoding = 'async';
+		img.draggable = false;
+		img.className = 'frame';
+		img.src = imageUrl(this.cameraId, e.ts);
+		const done = (ok) => {
+			this.active--;
+			if (ok) {
+				e.state = 'done';
+				e.img = img;
+				this.adjustBudget(img);
+				e.resolve(img);
+			}
+			else {
+				e.state = 'error';
+				if (this.entries.get(e.ts) === e) this.entries.delete(e.ts);
+				e.resolve(null);
+			}
+			this.pump();
+		};
+		img.decode().then(() => done(true), () => done(img.complete && img.naturalWidth > 0));
+	}
+
+	adjustBudget(img) {
+		const bytes = Math.max(1, img.naturalWidth * img.naturalHeight * 4);
+		this.max = clamp(Math.floor(DECODED_BUDGET / bytes), 12, 120);
+	}
+
+	evict() {
+		for (const [ts, e] of this.entries) {
+			if (this.entries.size <= this.max) break;
+			if (e.state === 'loading' || ts === this.pinned) continue;
+			if (e.state === 'queued') {
+				const qi = this.queue.indexOf(e);
+				if (qi >= 0) this.queue.splice(qi, 1);
+				e.resolve(null);
+			}
+			this.entries.delete(ts);
+		}
+	}
+}
+
+class Viewer {
+	constructor(root, cameraId) {
+		this.root = root;
+		this.cameraId = cameraId;
+		this.days = new Map(); // "yyyy-MM-dd" -> { day, frames, temps, prev, next }
+		this.dayRequests = new Map();
+		this.loader = new FrameLoader(cameraId);
+		this.cur = null; // { day, i }
+		this.shownTs = null;
+		this.playing = false;
+		this.playToken = 0;
+		this.showToken = 0;
+		this.warmedDays = new Set();
+		const savedFps = +localStorage.getItem('tl.fps');
+		this.fps = SPEEDS.includes(savedFps) ? savedFps : 10;
+		this.clockSkew = 0;
+	}
+
+	// ---------------------------------------------------------------- setup
+
+	async init() {
+		this.buildDom();
+		try {
+			this.info = await getJSON('/api/cameras/' + this.cameraId);
+		}
+		catch (e) {
+			this.fatal(e instanceof HttpError && e.status === 404 ? 'This camera does not exist.' : 'The camera could not be loaded: ' + e.message);
+			return;
+		}
+		this.clockSkew = this.info.serverTime - Date.now();
+		this.nameEl.textContent = this.info.name;
+		this.siteTitle = this.info.title || '';
+		this.restrictedEl.hidden = !this.info.restricted;
+		getJSON('/api/cameras/' + this.cameraId + '/days').then(d => this.calendar.setMonths(d.months)).catch(() => { });
+
+		const t = new URLSearchParams(location.search).get('t');
+		let start = null;
+		if (t && /^\d{14}$/.test(t))
+			start = await this.positionNear(dayOf(t), t.substring(8));
+		if (!start && this.info.latest)
+			start = await this.positionNear(dayOf(this.info.latest), this.info.latest.substring(8));
+		if (!start && this.info.lastDay)
+			start = await this.positionNear(this.info.lastDay, '235959');
+		if (!start) {
+			this.fatal(this.info.scanning ? 'The archive is still being scanned.  Try again in a moment.' : 'This camera has no images yet.');
+			return;
+		}
+		this.goTo(start);
+		setInterval(() => this.pollLatest(), LIVE_POLL_MS);
+		setInterval(() => this.updateLiveBadge(), 15000);
+	}
+
+	buildDom() {
+		const back = el('a', { class: 'iconbtn', href: '/', title: 'All cameras', 'aria-label': 'All cameras' });
+		back.append(icon('back'));
+		this.nameEl = el('h1', { class: 'cam-name' });
+		this.restrictedEl = el('span', { class: 'restricted-badge', title: 'Restricted camera: only visible from allowed networks' });
+		this.restrictedEl.append(icon('lock'));
+		this.restrictedEl.hidden = true;
+
+		this.dateBtn = el('button', { type: 'button', class: 'date-btn', 'aria-haspopup': 'dialog', 'aria-expanded': 'false', title: 'Choose a date (C)', onclick: () => this.toggleCalendar() });
+		this.dateBtn.append(icon('calendar'), this.dateText = el('span', { class: 'date-text' }));
+		this.timeText = el('span', { class: 'time-text' });
+		this.tempText = el('span', { class: 'temp-text' });
+		this.liveBtn = el('button', { type: 'button', class: 'live-btn', title: 'Jump to the newest image (L)', onclick: () => this.goLatest() });
+		this.liveBtn.append(icon('live'), this.liveText = el('span'));
+
+		this.calendar = new Calendar({ onPick: day => this.pickDay(day) });
+		const when = el('div', { class: 'when' }, this.dateBtn, this.timeText, this.tempText, this.calendar.element);
+		this.topbar = el('header', { class: 'topbar' }, back, el('div', { class: 'cam-title' }, this.nameEl, this.restrictedEl), when, this.liveBtn);
+
+		this.stage = el('div', { class: 'stage', tabindex: '-1' });
+		this.spinner = el('div', { class: 'spinner', 'aria-hidden': 'true' });
+		this.spinner.hidden = true;
+		this.message = el('div', { class: 'stage-message', role: 'status' });
+		this.message.hidden = true;
+		this.zp = new ZoomPan(this.stage, {
+			onSwipe: dir => this.stepFrame(dir),
+			onTap: () => this.toggleControls(),
+			onChange: scale => { this.zoomBtn.disabled = scale <= 1.001; },
+		});
+
+		this.timeline = new Timeline({
+			onSeek: (i, final) => this.seek(i, final),
+			formatLabel: hms => formatTime(dayKey(this.cur ? this.cur.day : '2000-01-01') + hms),
+		});
+
+		this.playBtn = iconButton('play', 'Play (Space)', () => this.togglePlay(), 'play');
+		this.prevDayBtn = iconButton('prevDay', 'Previous day (Up)', () => this.stepDay(-1));
+		this.prevBtn = iconButton('prev', 'Previous image (Left)', () => this.stepFrame(-1));
+		this.nextBtn = iconButton('next', 'Next image (Right)', () => this.stepFrame(1));
+		this.nextDayBtn = iconButton('nextDay', 'Next day (Down)', () => this.stepDay(1));
+
+		this.speedSel = el('select', { class: 'speed', 'aria-label': 'Playback speed', title: 'Playback speed ([ and ])' });
+		for (const s of SPEEDS) this.speedSel.append(el('option', { value: String(s), text: s + ' fps', selected: s === this.fps }));
+		this.speedSel.addEventListener('change', () => this.setFps(+this.speedSel.value));
+
+		this.zoomBtn = iconButton('zoomReset', 'Reset zoom (0)', () => this.zp.reset());
+		this.zoomBtn.disabled = true;
+		this.downloadLink = el('a', { class: 'iconbtn hide-narrow', title: 'Download this image', 'aria-label': 'Download this image', download: '' });
+		this.downloadLink.append(icon('download'));
+		this.fsBtn = iconButton('fullscreen', 'Full screen (F)', () => this.toggleFullscreen());
+		if (!document.fullscreenEnabled) this.fsBtn.hidden = true;
+		const helpBtn = iconButton('help', 'Keyboard shortcuts (?)', () => this.showHelp(), 'hide-narrow');
+
+		const transport = el('div', { class: 'transport' }, this.prevDayBtn, this.prevBtn, this.playBtn, this.nextBtn, this.nextDayBtn);
+		const left = el('div', { class: 'ctl-left' }, this.speedSel);
+		const right = el('div', { class: 'ctl-right' }, this.zoomBtn, this.downloadLink, this.fsBtn, helpBtn);
+		this.controls = el('footer', { class: 'controls' }, this.timeline.element, el('div', { class: 'ctl-row' }, left, transport, right));
+
+		this.viewer = el('div', { class: 'viewer' }, this.stage, this.spinner, this.message, this.topbar, this.controls);
+		this.root.append(this.viewer);
+
+		document.addEventListener('keydown', e => this.onKey(e));
+		document.addEventListener('fullscreenchange', () => {
+			const fs = !!document.fullscreenElement;
+			this.fsBtn.replaceChildren(icon(fs ? 'exitFullscreen' : 'fullscreen'));
+			this.fsBtn.title = fs ? 'Exit full screen (F)' : 'Full screen (F)';
+			this.fsBtn.setAttribute('aria-label', this.fsBtn.title);
+		});
+		// Auto-hide controls while playing; any pointer movement shows them again.
+		this.viewer.addEventListener('pointermove', e => { if (e.pointerType === 'mouse') this.poke(); });
+		this.controls.addEventListener('pointerenter', () => { this.overControls = true; this.poke(); });
+		this.controls.addEventListener('pointerleave', () => { this.overControls = false; });
+		document.addEventListener('visibilitychange', () => { if (!document.hidden) this.pollLatest(); });
+	}
+
+	fatal(msg) {
+		this.message.textContent = msg;
+		this.message.hidden = false;
+		this.controls.hidden = true;
+		this.dateBtn.disabled = true;
+		this.liveBtn.hidden = true;
+	}
+
+	// ---------------------------------------------------------------- data
+
+	/** Loads a day's frame list (cached).  warm: ask the server to read the day ahead into its cache (from "HHmmss" or "1" = start). */
+	loadDay(day, { fresh = false, warm = null } = {}) {
+		if (!fresh && !warm && this.days.has(day)) return Promise.resolve(this.days.get(day));
+		if (!fresh && !warm && this.dayRequests.has(day)) return this.dayRequests.get(day);
+		const url = '/api/cameras/' + this.cameraId + '/day/' + day + (warm ? '?warm=' + warm : '');
+		const p = getJSON(url).then(d => {
+			this.days.set(day, d);
+			this.dayRequests.delete(day);
+			return d;
+		}, err => {
+			this.dayRequests.delete(day);
+			throw err;
+		});
+		if (!fresh && !warm) this.dayRequests.set(day, p);
+		return p;
+	}
+
+	/** Position of the frame nearest to a time of day on a day (or the nearest day with frames after it). */
+	async positionNear(day, hms) {
+		try {
+			let d = await this.loadDay(day);
+			if (!d.frames.length) {
+				const alt = d.next || d.prev;
+				if (!alt) return null;
+				d = await this.loadDay(alt);
+				if (!d.frames.length) return null;
+			}
+			return { day: d.day, i: nearest(d.frames, secondsOf(hms)) };
+		}
+		catch (e) {
+			toast('Could not load ' + day + ': ' + e.message, true);
+			return null;
+		}
+	}
+
+	tsOf(pos) { return dayKey(pos.day) + this.days.get(pos.day).frames[pos.i]; }
+
+	/** The position delta frames away, crossing into neighboring days as needed.  Null at either end of the archive. */
+	async neighbor(pos, delta, warm) {
+		let d = this.days.get(pos.day);
+		const i = pos.i + delta;
+		if (i >= 0 && i < d.frames.length) return { day: pos.day, i };
+		for (let hops = 0; hops < 31; hops++) {
+			const nd = delta > 0 ? d.next : d.prev;
+			if (!nd) return null;
+			d = await this.loadDay(nd, warm && delta > 0 && !this.warmedDays.has(nd) ? { warm: '1' } : {});
+			if (warm) this.warmedDays.add(nd);
+			if (d.frames.length) return { day: nd, i: delta > 0 ? 0 : d.frames.length - 1 };
+		}
+		return null;
+	}
+
+	/** Upcoming frame timestamps using only day lists already loaded; also reports the next day to fetch, if any. */
+	peekAhead(pos, n) {
+		const out = [];
+		let day = pos.day, d = this.days.get(day), i = pos.i;
+		let needDay = null;
+		while (out.length < n) {
+			i++;
+			if (i >= d.frames.length) {
+				if (!d.next) break;
+				const nd = this.days.get(d.next);
+				if (!nd) { needDay = d.next; break; }
+				day = d.next; d = nd; i = -1;
+				continue;
+			}
+			out.push(dayKey(day) + d.frames[i]);
+		}
+		return { list: out, needDay };
+	}
+
+	// ---------------------------------------------------------------- display
+
+	/** Navigates to a position (stops playback unless asked not to). */
+	async goTo(pos, { keepPlaying = false } = {}) {
+		if (!keepPlaying) this.pause();
+		const token = ++this.showToken;
+		this.cur = pos;
+		this.updateUi();
+		const ts = this.tsOf(pos);
+		const img = await this.withSpinner(this.loader.load(ts, true), token);
+		if (token !== this.showToken) return;
+		if (img) this.display(img, ts);
+		else toast('The image for ' + formatTime(ts) + ' could not be loaded.', true);
+		this.preloadAround(pos);
+	}
+
+	/** Puts a decoded image on screen. */
+	display(img, ts) {
+		if (this.shownImg !== img) {
+			img.alt = this.info.name + ', ' + formatDate(ts) + ' ' + formatTime(ts);
+			if (this.shownImg && this.shownImg.parentNode === this.stage) this.stage.replaceChild(img, this.shownImg);
+			else this.stage.append(img);
+			this.shownImg = img;
+			this.zp.attach(img);
+		}
+		this.shownTs = ts;
+		this.loader.pinned = ts;
+	}
+
+	async withSpinner(promise, token) {
+		const t = setTimeout(() => { if (token === this.showToken) this.spinner.hidden = false; }, 250);
+		try { return await promise; }
+		finally {
+			clearTimeout(t);
+			if (token === this.showToken) this.spinner.hidden = true;
+		}
+	}
+
+	updateUi() {
+		const pos = this.cur;
+		const d = this.days.get(pos.day);
+		if (this.timelineDay !== pos.day || this.timelineCount !== d.frames.length) {
+			this.timeline.setFrames(d.frames);
+			this.timelineDay = pos.day;
+			this.timelineCount = d.frames.length;
+		}
+		this.timeline.setIndex(pos.i);
+		const ts = this.tsOf(pos);
+		this.dateText.textContent = formatDate(ts);
+		this.dateBtn.setAttribute('aria-label', 'Date: ' + formatDate(ts) + '. Choose a date');
+		this.timeText.textContent = formatTime(ts);
+		const temp = d.temps ? formatTemp(d.temps[pos.i]) : null;
+		this.tempText.textContent = temp || '';
+		this.tempText.hidden = !temp;
+		this.prevBtn.disabled = pos.i === 0 && !d.prev;
+		this.nextBtn.disabled = pos.i === d.frames.length - 1 && !d.next;
+		this.prevDayBtn.disabled = !d.prev;
+		this.nextDayBtn.disabled = !d.next;
+		this.downloadLink.href = imageUrl(this.cameraId, ts);
+		this.downloadLink.setAttribute('download', this.cameraId + '-' + ts + '.jpg');
+		document.title = this.info.name + ' · ' + formatDateShort(ts) + ' ' + formatTimeShort(ts) + (this.siteTitle ? ' · ' + this.siteTitle : '');
+		this.updateLiveBadge();
+		this.scheduleUrlUpdate();
+	}
+
+	isAtLatest() {
+		if (!this.cur || !this.info.latest) return false;
+		return this.tsOf(this.cur) >= this.info.latest;
+	}
+
+	updateLiveBadge() {
+		if (!this.info) return;
+		const atLatest = this.isAtLatest();
+		this.liveBtn.classList.toggle('is-live', atLatest && !this.info.stale);
+		this.liveBtn.classList.toggle('is-stale', atLatest && !!this.info.stale);
+		if (atLatest && this.info.stale) {
+			this.liveText.textContent = this.info.staleMessage || 'Offline';
+			this.liveBtn.title = 'Newest image: ' + (this.info.latestTime ? relativeAge(Date.now() + this.clockSkew - this.info.latestTime) : 'unknown');
+		}
+		else {
+			this.liveText.textContent = atLatest ? 'Live' : 'Latest';
+			this.liveBtn.title = atLatest ? 'Showing the newest image; new images appear automatically' : 'Jump to the newest image (L)';
+		}
+	}
+
+	scheduleUrlUpdate() {
+		// Debounced while browsing; throttled (not reset by every frame) while playing.
+		if (this.playing && this.urlTimer) return;
+		clearTimeout(this.urlTimer);
+		this.urlTimer = setTimeout(() => {
+			this.urlTimer = null;
+			const url = this.isAtLatest() ? '/' + this.cameraId : '/' + this.cameraId + '?t=' + this.tsOf(this.cur);
+			if (location.pathname + location.search !== url) history.replaceState(null, '', url);
+		}, this.playing ? 1500 : 300);
+	}
+
+	/** Preloads a few frames on each side of a paused position. */
+	preloadAround(pos) {
+		const keep = new Set([this.tsOf(pos)]);
+		const { list } = this.peekAhead(pos, 4);
+		for (const ts of list) { keep.add(ts); this.loader.load(ts, false); }
+		const d = this.days.get(pos.day);
+		for (let k = 1; k <= 2 && pos.i - k >= 0; k++) {
+			const ts = dayKey(pos.day) + d.frames[pos.i - k];
+			keep.add(ts);
+			this.loader.load(ts, false);
+		}
+		this.loader.prune(keep);
+	}
+
+	/** Keeps the playback buffer full, fetching the next day's list early so day boundaries don't stall. */
+	preloadAhead(pos) {
+		const n = clamp(Math.round(this.fps * 3), 6, Math.floor(this.loader.max * 0.75));
+		const { list, needDay } = this.peekAhead(pos, n);
+		const keep = new Set(list);
+		keep.add(this.tsOf(pos));
+		this.loader.prune(keep);
+		for (const ts of list) this.loader.load(ts, false);
+		if (needDay && !this.dayRequests.has(needDay)) {
+			const warm = this.warmedDays.has(needDay) ? null : '1';
+			this.warmedDays.add(needDay);
+			this.loadDay(needDay, warm ? { warm } : {}).catch(() => { });
+		}
+	}
+
+	// ---------------------------------------------------------------- playback
+
+	togglePlay() { if (this.playing) this.pause(); else this.play(); }
+
+	async play() {
+		if (this.playing || !this.cur) return;
+		if (this.isAtLatest()) {
+			toast('Already at the newest image.  Pick an earlier time to play from.');
+			return;
+		}
+		this.playing = true;
+		const token = ++this.playToken;
+		this.viewer.classList.add('playing');
+		this.playBtn.replaceChildren(icon('pause'));
+		this.playBtn.title = 'Pause (Space)';
+		this.playBtn.setAttribute('aria-label', 'Pause');
+		this.poke();
+		// Ask the server to start reading this day from the current frame onward.
+		if (!this.warmedDays.has(this.cur.day)) {
+			this.warmedDays.add(this.cur.day);
+			this.loadDay(this.cur.day, { warm: this.days.get(this.cur.day).frames[this.cur.i] }).catch(() => { });
+		}
+		this.preloadAhead(this.cur);
+		let last = performance.now();
+		while (this.playing && token === this.playToken) {
+			let next;
+			try {
+				next = await this.neighbor(this.cur, 1, true);
+			}
+			catch (e) {
+				toast('Playback stopped: ' + e.message, true);
+				break;
+			}
+			if (token !== this.playToken) return;
+			if (!next) {
+				// End of the archive: check for anything newer, otherwise stop here and follow live.
+				await this.pollLatest(true);
+				if (token !== this.playToken) return;
+				next = await this.neighbor(this.cur, 1, true).catch(() => null);
+				if (!next) break;
+			}
+			const ts = this.tsOf(next);
+			const showToken = ++this.showToken;
+			const img = await this.withSpinner(this.loader.load(ts, true), showToken);
+			if (token !== this.playToken) return;
+			const wait = last + 1000 / this.fps - performance.now();
+			if (wait > 4) await sleep(wait);
+			if (token !== this.playToken || showToken !== this.showToken) return;
+			this.cur = next;
+			this.updateUi();
+			if (img) this.display(img, ts);
+			last = performance.now();
+			this.preloadAhead(next);
+		}
+		if (token === this.playToken) this.pause();
+	}
+
+	pause() {
+		if (!this.playing) return;
+		this.playing = false;
+		this.playToken++;
+		this.viewer.classList.remove('playing', 'controls-hidden');
+		this.playBtn.replaceChildren(icon('play'));
+		this.playBtn.title = 'Play (Space)';
+		this.playBtn.setAttribute('aria-label', 'Play');
+		this.warmedDays.clear();
+		if (this.cur) {
+			this.scheduleUrlUpdate();
+			this.preloadAround(this.cur);
+		}
+	}
+
+	setFps(f) {
+		this.fps = f;
+		this.speedSel.value = String(f);
+		localStorage.setItem('tl.fps', String(f));
+	}
+
+	changeSpeed(dir) {
+		const i = SPEEDS.indexOf(this.fps);
+		const ni = clamp((i < 0 ? 4 : i) + dir, 0, SPEEDS.length - 1);
+		this.setFps(SPEEDS[ni]);
+		toast(SPEEDS[ni] + ' frames per second');
+	}
+
+	// ---------------------------------------------------------------- navigation
+
+	async stepFrame(delta) {
+		if (!this.cur) return;
+		try {
+			const p = await this.neighbor(this.cur, delta, false);
+			if (p) this.goTo(p);
+		}
+		catch (e) { toast(e.message, true); }
+	}
+
+	async stepDay(dir) {
+		if (!this.cur) return;
+		const d = this.days.get(this.cur.day);
+		const target = dir < 0 ? d.prev : d.next;
+		if (!target) return;
+		const hms = d.frames[this.cur.i];
+		const p = await this.positionNear(target, hms);
+		if (p) this.goTo(p);
+	}
+
+	async pickDay(day) {
+		const hms = this.cur ? this.days.get(this.cur.day).frames[this.cur.i] : '120000';
+		const p = await this.positionNear(day, hms);
+		if (p) this.goTo(p);
+	}
+
+	seek(i, final) {
+		if (!this.cur) return;
+		if (i === this.cur.i && !final) return;
+		this.goTo({ day: this.cur.day, i });
+	}
+
+	async goLatest() {
+		await this.pollLatest(true);
+		if (!this.info.latest) return;
+		const p = await this.positionNear(dayOf(this.info.latest), this.info.latest.substring(8));
+		if (p) this.goTo(p);
+	}
+
+	goEdge(end) {
+		if (!this.cur) return;
+		const d = this.days.get(this.cur.day);
+		this.goTo({ day: this.cur.day, i: end ? d.frames.length - 1 : 0 });
+	}
+
+	/** Checks for newer images.  When showing the newest image (and not playing), moves to the new one. */
+	async pollLatest(force) {
+		if (!this.info || (!force && document.hidden)) return;
+		const wasAtLatest = this.isAtLatest() && !this.playing;
+		let info;
+		try {
+			info = await getJSON('/api/cameras/' + this.cameraId);
+		}
+		catch { return; }
+		const changed = info.latest !== this.info.latest;
+		this.info = info;
+		this.clockSkew = info.serverTime - Date.now();
+		if (changed && info.latest) {
+			const day = dayOf(info.latest);
+			this.calendar.addDay(day);
+			try {
+				await this.loadDay(day, { fresh: true });
+				// The previous last day may now have a "next" day.
+				if (this.cur && this.cur.day !== day && this.days.has(this.cur.day) && !this.days.get(this.cur.day).next)
+					await this.loadDay(this.cur.day, { fresh: true });
+			}
+			catch { return; }
+			if (this.cur) {
+				// Day lists were replaced; re-find the current frame by its time.
+				const d = this.days.get(this.cur.day);
+				const hms = this.shownTs && dayOf(this.shownTs) === this.cur.day ? this.shownTs.substring(8) : d.frames[Math.min(this.cur.i, d.frames.length - 1)];
+				const i = d.frames.indexOf(hms);
+				if (i >= 0) this.cur = { day: this.cur.day, i };
+			}
+			if (wasAtLatest) {
+				const p = await this.positionNear(day, info.latest.substring(8));
+				if (p) { this.goTo(p); return; }
+			}
+			if (this.cur) this.updateUi();
+		}
+		this.updateLiveBadge();
+	}
+
+	// ---------------------------------------------------------------- chrome
+
+	toggleCalendar() {
+		if (!this.cur) return;
+		this.pause();
+		this.calendar.toggle(this.dateBtn, this.cur.day);
+	}
+
+	toggleFullscreen() {
+		if (document.fullscreenElement) document.exitFullscreen();
+		else this.viewer.requestFullscreen().catch(() => { });
+	}
+
+	/** Shows the controls and restarts the auto-hide timer. */
+	poke() {
+		this.viewer.classList.remove('controls-hidden');
+		clearTimeout(this.idleTimer);
+		if (this.playing)
+			this.idleTimer = setTimeout(() => {
+				if (this.playing && !this.overControls && !this.calendar.isOpen) this.viewer.classList.add('controls-hidden');
+			}, 2500);
+	}
+
+	toggleControls() {
+		if (this.viewer.classList.contains('controls-hidden')) this.poke();
+		else if (this.playing) this.viewer.classList.add('controls-hidden');
+	}
+
+	showHelp() {
+		if (!this.helpDialog) {
+			const rows = [
+				['Space', 'Play / pause'],
+				['← →', 'Previous / next image (Shift: 10 images)'],
+				['↑ ↓', 'Previous / next day, same time'],
+				['Home / End', 'First / last image of the day'],
+				['L', 'Newest image'],
+				['[ ]', 'Slower / faster'],
+				['C', 'Calendar'],
+				['+ − 0', 'Zoom in / out / reset'],
+				['F', 'Full screen'],
+				['Wheel, drag, pinch', 'Zoom and pan the image'],
+				['Double-click / double-tap', 'Zoom in / reset'],
+				['Swipe', 'Previous / next image (when not zoomed)'],
+			];
+			const table = el('table', { class: 'keys' });
+			for (const [k, v] of rows) table.append(el('tr', null, el('th', { scope: 'row', text: k }), el('td', { text: v })));
+			const close = iconButton('close', 'Close', () => this.helpDialog.close(), 'dialog-close');
+			this.helpDialog = el('dialog', { class: 'help', 'aria-label': 'Keyboard shortcuts' }, el('h2', { text: 'Shortcuts' }), close, table);
+			this.helpDialog.addEventListener('click', e => { if (e.target === this.helpDialog) this.helpDialog.close(); });
+			this.viewer.append(this.helpDialog);
+		}
+		this.pause();
+		this.helpDialog.showModal();
+	}
+
+	onKey(e) {
+		if (e.ctrlKey || e.metaKey || e.altKey) return;
+		const t = e.target;
+		if (t && (t.tagName === 'INPUT' || t.tagName === 'SELECT' || t.tagName === 'TEXTAREA')) return;
+		if (this.calendar.isOpen || (this.helpDialog && this.helpDialog.open)) return;
+		const onButton = t && (t.tagName === 'BUTTON' || t.tagName === 'A');
+		this.poke();
+		let handled = true;
+		switch (e.key) {
+			case ' ':
+			case 'k':
+				if (onButton && e.key === ' ') { handled = false; break; }
+				this.togglePlay();
+				break;
+			case 'ArrowLeft': this.stepFrame(e.shiftKey ? -10 : -1); break;
+			case 'ArrowRight': this.stepFrame(e.shiftKey ? 10 : 1); break;
+			case 'ArrowUp': case 'PageUp': this.stepDay(-1); break;
+			case 'ArrowDown': case 'PageDown': this.stepDay(1); break;
+			case 'Home': this.goEdge(false); break;
+			case 'End': this.goEdge(true); break;
+			case 'l': case 'L': this.goLatest(); break;
+			case '[': this.changeSpeed(-1); break;
+			case ']': this.changeSpeed(1); break;
+			case 'c': case 'C': case 'd': this.toggleCalendar(); break;
+			case 'f': case 'F': this.toggleFullscreen(); break;
+			case '+': case '=': this.zp.zoomCenter(1.5); break;
+			case '-': case '_': this.zp.zoomCenter(1 / 1.5); break;
+			case '0': this.zp.reset(); break;
+			case '?': this.showHelp(); break;
+			default: handled = false;
+		}
+		if (handled) e.preventDefault();
+	}
+}
+
+/** Index of the frame ("HHmmss") nearest to a number of seconds since midnight. */
+function nearest(frames, sec) {
+	let best = 0, bestDiff = Infinity;
+	for (let i = 0; i < frames.length; i++) {
+		const diff = Math.abs(secondsOf(frames[i]) - sec);
+		if (diff < bestDiff) { best = i; bestDiff = diff; }
+	}
+	return best;
+}
