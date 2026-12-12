@@ -81,6 +81,40 @@ function fmtBytes(n) {
 	do { n /= 1024; i++; } while (n >= 1024 && i < u.length - 1);
 	return n.toFixed(n < 10 ? 1 : 0) + ' ' + u[i];
 }
+// Small inline icons.  Static markup from this file only; never user data.
+const ICONS = {
+	grip: '<circle cx="9" cy="6" r="1.6"/><circle cx="15" cy="6" r="1.6"/><circle cx="9" cy="12" r="1.6"/><circle cx="15" cy="12" r="1.6"/><circle cx="9" cy="18" r="1.6"/><circle cx="15" cy="18" r="1.6"/>',
+	hidden: '<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3l18 18"/><path d="M10.6 5.1A10 10 0 0 1 12 5c5 0 9 5 10 7a17 17 0 0 1-3.2 4.2M6.6 6.6C4.4 8 2.8 10.3 2 12c1 2 5 7 10 7 1.6 0 3-.4 4.4-1.1"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/></g>',
+	unlisted: '<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 14a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-1 1"/><path d="M14 10a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l1-1"/></g>',
+	lock: '<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></g>',
+};
+function svgIcon(name, label) {
+	const span = el('span', { class: 'ico ico-' + name });
+	if (label) { span.setAttribute('role', 'img'); span.setAttribute('aria-label', label); span.title = label; }
+	else span.setAttribute('aria-hidden', 'true');
+	span.innerHTML = '<svg viewBox="0 0 24 24" fill="currentColor">' + ICONS[name] + '</svg>';
+	return span;
+}
+
+/** Where visitors reach the public site: the configured public address, else this host name with the public HTTPS (or HTTP) port. */
+function publicOrigin() {
+	const configured = settings.site.publicOrigin;
+	if (configured) return configured;
+	const sv = settings.server;
+	const host = location.hostname.includes(':') && !location.hostname.startsWith('[') ? '[' + location.hostname + ']' : location.hostname;
+	if (sv.httpsPort > 0) return 'https://' + host + (sv.httpsPort === 443 ? '' : ':' + sv.httpsPort);
+	if (sv.httpPort > 0) return 'http://' + host + (sv.httpPort === 80 ? '' : ':' + sv.httpPort);
+	return null;
+}
+function publicCameraUrl(id) {
+	const o = publicOrigin();
+	return o ? o + '/' + encodeURIComponent(id) : null;
+}
+
+/** Visibility of a camera on the public site: 'hidden', 'unlisted' or 'public'. */
+function cameraState(c) { return !c.visible ? 'hidden' : !c.listed ? 'unlisted' : 'public'; }
+const STATE_LABELS = { hidden: 'Hidden from the public site', unlisted: 'Not listed on the overview page (direct link only)', public: 'Public and listed' };
+
 function lines(text) { return text.split(/\r?\n/).map(s => s.trim()).filter(s => s.length > 0); }
 function clone(o) { return JSON.parse(JSON.stringify(o)); }
 
@@ -178,11 +212,29 @@ async function showConsole() {
 	root.replaceChildren(header, main, saveBar);
 	if (settings.initialPasswordFileExists)
 		toast('You are using the generated initial password.  Change it on the Account tab.');
-	selectTab(currentTab);
+	if (!routeFromHash()) selectTab(currentTab);
 }
+
+const TAB_KEYS = ['status', 'cameras', 'ftp', 'site', 'account'];
+
+/** Opens the tab (and camera) named by the URL fragment: #site, #cameras, #cameras/<id>.  Returns false if there is none. */
+function routeFromHash() {
+	const m = /^#([a-z]+)(?:\/([a-z0-9]{1,64}))?$/.exec(location.hash);
+	if (!m || !TAB_KEYS.includes(m[1]) || !draft) return false;
+	if (m[1] === 'cameras' && m[2]) {
+		const i = draft.cameras.findIndex(c => c.id === m[2]);
+		if (i >= 0) selectedCamera = i;
+	}
+	selectTab(m[1]);
+	return true;
+}
+window.addEventListener('hashchange', () => { if (session && draft) routeFromHash(); });
 
 function selectTab(k) {
 	currentTab = k;
+	// Keep the fragment in step (without adding history entries) so a reload stays on this tab.
+	if (!location.hash.startsWith('#' + k) || (k !== 'cameras' && location.hash !== '#' + k))
+		history.replaceState(null, '', '#' + k);
 	for (const b of document.querySelectorAll('.tab')) b.setAttribute('aria-selected', String(b.dataset.tab === k));
 	clearInterval(statusTimer);
 	const main = document.querySelector('.content');
@@ -283,9 +335,13 @@ function renderStatus(main) {
 				add2('Last upload', fmtAge(c.ingest.lastIngestTime));
 				if (c.ingest.lastError) add2('Last error', c.ingest.lastError + ' (' + fmtAge(c.ingest.lastErrorTime) + ')', 'error');
 			}
+			const pub = publicCameraUrl(c.id);
+			const links = el('div', { class: 'cam-links' },
+				el('a', { href: '#cameras/' + c.id, text: 'Camera settings' }),
+				pub ? el('a', { href: pub, target: '_blank', rel: 'noopener', text: 'Public page ↗', title: pub + (c.visible ? '' : ' (hidden: visitors get a 404)') }) : null);
 			cards.push(el('article', { class: 'card cam' },
 				el('div', { class: 'thumb' }, img),
-				el('div', { class: 'cam-body' }, el('h3', null, c.name + ' ', el('code', { text: c.id })), badges, kv2)));
+				el('div', { class: 'cam-body' }, el('h3', null, c.name + ' ', el('code', { text: c.id })), badges, kv2, links)));
 		}
 		camsBox.replaceChildren(el('h2', { text: 'Cameras' }), ...(cards.length ? cards : [el('p', { class: 'muted', text: 'No cameras are configured.  Add some on the Cameras tab.' })]));
 	}
@@ -314,7 +370,7 @@ function newCamera() {
 let selectedCamera = 0;
 
 function renderCameras(main) {
-	const list = el('ol', { class: 'cam-list' });
+	const list = el('ol', { class: 'cam-list', 'aria-label': 'Cameras, in display order' });
 	const editor = el('section', { class: 'card editor' });
 	const addBtn = el('button', { type: 'button', class: 'ghost', text: '+ Add camera', onclick: () => {
 		draft.cameras.push(newCamera());
@@ -323,20 +379,51 @@ function renderCameras(main) {
 		redraw();
 	} });
 	const importBtn = el('button', { type: 'button', class: 'ghost', text: 'Import old Config.cfg…', onclick: () => importLegacy(redraw) });
-	main.append(el('div', { class: 'split' }, el('aside', { class: 'card' }, el('h2', { text: 'Cameras' }), list, el('div', { class: 'actions' }, addBtn, importBtn)), editor));
+	const legend = el('ul', { class: 'cam-legend', 'aria-label': 'Legend' },
+		el('li', { class: 'state-public' }, el('span', { class: 'swatch' }), 'Public'),
+		el('li', { class: 'state-unlisted' }, el('span', { class: 'swatch' }), svgIcon('unlisted'), 'Unlisted'),
+		el('li', { class: 'state-hidden' }, el('span', { class: 'swatch' }), svgIcon('hidden'), 'Hidden'),
+		el('li', null, svgIcon('lock'), 'IP allow list'));
+	main.append(el('div', { class: 'split' },
+		el('aside', { class: 'card' }, el('h2', { text: 'Cameras' }), list, legend,
+			el('p', { class: 'help', text: 'Drag the handle to change the order on the overview page (or focus it and press ↑ or ↓).' }),
+			el('div', { class: 'actions' }, addBtn, importBtn)),
+		editor));
 
-	function redraw() {
+	function fillItem(item, c) {
+		const st = cameraState(c);
+		item.className = 'cam-item state-' + st + (item.classList.contains('selected') ? ' selected' : '');
+		const name = c.name || '(unnamed)';
+		const pick = item.querySelector('.pick');
+		pick.title = name + (c.id ? ' (' + c.id + ')' : '');
+		const flags = [];
+		if (st !== 'public') flags.push(svgIcon(st, STATE_LABELS[st]));
+		if (c.allowedIpRanges.length) flags.push(svgIcon('lock', 'Only some client addresses may see it'));
+		pick.replaceChildren(el('span', { class: 'name', text: name }), el('span', { class: 'flags' }, ...flags));
+		pick.setAttribute('aria-label', name + (st === 'public' ? '' : ', ' + st) + (c.allowedIpRanges.length ? ', IP restricted' : ''));
+		item.querySelector('.drag-handle').setAttribute('aria-label', 'Move ' + name + ' (drag, or press the up and down arrow keys)');
+	}
+
+	function redraw(focusHandleOf) {
 		list.replaceChildren();
 		draft.cameras.forEach((c, i) => {
-			const item = el('li', { class: i === selectedCamera ? 'selected' : '' });
-			const pick = el('button', { type: 'button', class: 'pick', onclick: () => { selectedCamera = i; redraw(); } },
-				el('span', { class: 'name', text: c.name || '(unnamed)' }), el('code', { text: c.id || '?' }));
-			const up = el('button', { type: 'button', class: 'mini', title: 'Move up', 'aria-label': 'Move ' + c.name + ' up', text: '↑', disabled: i === 0, onclick: () => move(i, -1) });
-			const down = el('button', { type: 'button', class: 'mini', title: 'Move down', 'aria-label': 'Move ' + c.name + ' down', text: '↓', disabled: i === draft.cameras.length - 1, onclick: () => move(i, 1) });
-			if (!c.visible) item.classList.add('hidden-cam');
-			item.append(pick, up, down);
+			const handle = el('button', { type: 'button', class: 'drag-handle', title: 'Drag to reorder (or press ↑ ↓)' }, svgIcon('grip'));
+			const pick = el('button', { type: 'button', class: 'pick', onclick: () => { selectedCamera = i; history.replaceState(null, '', '#cameras/' + (c.id || '')); redraw(); } });
+			const item = el('li', { class: i === selectedCamera ? 'selected' : '' }, handle, pick);
+			fillItem(item, c);
+			handle.addEventListener('pointerdown', e => startDrag(e, i));
+			handle.addEventListener('keydown', e => {
+				const d = e.key === 'ArrowUp' ? -1 : e.key === 'ArrowDown' ? 1 : 0;
+				if (!d) return;
+				e.preventDefault();
+				const to = i + d;
+				if (to < 0 || to >= draft.cameras.length) return;
+				moveCamera(i, to);
+				redraw(to);
+			});
 			list.append(item);
 		});
+		if (focusHandleOf !== undefined && list.children[focusHandleOf]) list.children[focusHandleOf].querySelector('.drag-handle').focus();
 		if (draft.cameras.length === 0) {
 			editor.replaceChildren(el('p', { class: 'muted', text: 'No cameras yet.' }));
 			return;
@@ -349,21 +436,83 @@ function renderCameras(main) {
 			redraw();
 		}, () => {
 			const item = list.children[selectedCamera];
-			const c = draft.cameras[selectedCamera];
-			if (item) {
-				item.querySelector('.name').textContent = c.name || '(unnamed)';
-				item.querySelector('code').textContent = c.id || '?';
-			}
+			if (item) fillItem(item, draft.cameras[selectedCamera]);
 		});
 	}
-	function move(i, d) {
-		const [c] = draft.cameras.splice(i, 1);
-		draft.cameras.splice(i + d, 0, c);
-		if (selectedCamera === i) selectedCamera = i + d;
-		else if (selectedCamera === i + d) selectedCamera = i;
+
+	function moveCamera(from, to) {
+		const [c] = draft.cameras.splice(from, 1);
+		draft.cameras.splice(to, 0, c);
+		if (selectedCamera === from) selectedCamera = to;
+		else if (from < selectedCamera && to >= selectedCamera) selectedCamera--;
+		else if (from > selectedCamera && to <= selectedCamera) selectedCamera++;
 		markDirty();
-		redraw();
 	}
+
+	/**
+	 * Drags an item by its handle with pointer events (mouse, touch and pen alike).  The item follows the pointer, the others
+	 * slide out of the way, and the list scrolls when the pointer nears its top or bottom edge.
+	 */
+	function startDrag(e, from) {
+		if (e.button !== 0 && e.pointerType === 'mouse') return;
+		e.preventDefault();
+		const handle = e.currentTarget;
+		try { handle.setPointerCapture(e.pointerId); } catch { /* not an active pointer (synthetic events) */ }
+		const items = [...list.children];
+		const dragged = items[from];
+		const tops = items.map(li => li.offsetTop);
+		const step = items.length > 1 ? (tops[1] - tops[0]) : dragged.offsetHeight;
+		const listTop = () => list.getBoundingClientRect().top;
+		const startY = e.clientY - listTop() + list.scrollTop;
+		let lastClientY = e.clientY, target = from, scrollTimer = 0;
+		dragged.classList.add('dragging');
+		list.classList.add('is-dragging');
+
+		const update = () => {
+			const dy = lastClientY - listTop() + list.scrollTop - startY;
+			dragged.style.transform = 'translateY(' + dy + 'px)';
+			const center = tops[from] + dy + dragged.offsetHeight / 2;
+			target = from;
+			for (let j = 0; j < items.length; j++) {
+				if (j === from) continue;
+				const mid = tops[j] + items[j].offsetHeight / 2;
+				if (j > from && center > mid) target = j;
+				if (j < from && center < mid && target > j) target = j;
+			}
+			for (let j = 0; j < items.length; j++) {
+				if (j === from) continue;
+				const shift = j > from && j <= target ? -step : j < from && j >= target ? step : 0;
+				items[j].style.transform = shift ? 'translateY(' + shift + 'px)' : '';
+			}
+		};
+		const autoScroll = () => {
+			const r = list.getBoundingClientRect();
+			const edge = 36;
+			const v = lastClientY < r.top + edge ? -Math.ceil((r.top + edge - lastClientY) / 4) : lastClientY > r.bottom - edge ? Math.ceil((lastClientY - (r.bottom - edge)) / 4) : 0;
+			if (v) { list.scrollTop += v; update(); }
+			scrollTimer = requestAnimationFrame(autoScroll);
+		};
+		const move = ev => { lastClientY = ev.clientY; update(); };
+		const end = ev => {
+			handle.removeEventListener('pointermove', move);
+			handle.removeEventListener('pointerup', end);
+			handle.removeEventListener('pointercancel', end);
+			cancelAnimationFrame(scrollTimer);
+			list.classList.remove('is-dragging');
+			for (const li of items) li.style.transform = '';
+			dragged.classList.remove('dragging');
+			if (ev.type === 'pointerup' && target !== from) {
+				moveCamera(from, target);
+				redraw(target);
+			}
+		};
+		handle.addEventListener('pointermove', move);
+		handle.addEventListener('pointerup', end);
+		handle.addEventListener('pointercancel', end);
+		scrollTimer = requestAnimationFrame(autoScroll);
+		update();
+	}
+
 	redraw();
 }
 
@@ -821,6 +970,7 @@ function renderSite(main) {
 	const proxies = el('textarea', { rows: '3', spellcheck: false, class: 'mono', placeholder: 'e.g. 127.0.0.1' });
 	proxies.value = s.trustedProxies.join('\n');
 	proxies.addEventListener('input', () => { s.trustedProxies = lines(proxies.value); markDirty(); });
+	const origin = bindText(el('input', { value: s.publicOrigin || '', maxlength: '200', spellcheck: false, autocapitalize: 'none', class: 'mono', placeholder: 'e.g. https://timelapse.example.com' }), 'publicOrigin');
 	const cf = el('input', { type: 'checkbox', checked: s.useCfConnectingIp });
 	cf.addEventListener('change', () => { s.useCfConnectingIp = cf.checked; markDirty(); });
 
@@ -845,6 +995,7 @@ function renderSite(main) {
 	main.append(
 		el('section', { class: 'card' }, el('h2', { text: 'Public site' }),
 			el('div', { class: 'cols' }, field('Site title', title, 'Browser tab title.'), field('Overview heading', heading, 'Shown at the top of the overview page.  Empty = site title.')),
+			field('Public address', origin, 'How visitors reach the public site (scheme, host name and optional port), used for the links to camera pages in this console.  Empty = this console’s host name with the public HTTPS port' + (settings.server.httpsPort > 0 ? ' (' + settings.server.httpsPort + ')' : '') + '.'),
 			checkField('Public site enabled', enabled, 'When off, the public site answers 503 Service Unavailable.  Uploads are still archived.')),
 		el('section', { class: 'card' }, el('h2', { text: 'Reverse proxies' }),
 			field('Trusted proxy addresses', proxies, 'Only connections from these addresses may supply the client address in X-Forwarded-For (read right to left, skipping trusted proxies).  Put WebProxy or cloudflared here.  One address or range per line.'),

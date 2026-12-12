@@ -184,4 +184,50 @@ namespace Timelapse.Tests
 		[InlineData("", "")]
 		public void DumpFolders(string old, string expected) => Assert.Equal(expected, LegacyImporter.ConvertDumpFolder(old));
 	}
+
+	public class PublicOriginTests
+	{
+		[Theory]
+		[InlineData("https://timelapse.example.com", "https://timelapse.example.com")]
+		[InlineData("https://timelapse.example.com/", "https://timelapse.example.com")]
+		[InlineData("HTTPS://Timelapse.Example.COM", "https://timelapse.example.com")]
+		[InlineData("https://timelapse.example.com:443", "https://timelapse.example.com")]
+		[InlineData("https://timelapse.example.com:8443", "https://timelapse.example.com:8443")]
+		[InlineData("http://192.168.1.5:44455", "http://192.168.1.5:44455")]
+		[InlineData("https://[2001:db8::1]:8443", "https://[2001:db8::1]:8443")]
+		public void Accepted(string input, string expected)
+		{
+			Assert.True(SettingsStore.TryParseOrigin(input, out string o));
+			Assert.Equal(expected, o);
+		}
+
+		[Theory]
+		[InlineData("timelapse.example.com")]
+		[InlineData("ftp://timelapse.example.com")]
+		[InlineData("javascript:alert(1)")]
+		[InlineData("https://timelapse.example.com/cams")]
+		[InlineData("https://timelapse.example.com/?x=1")]
+		[InlineData("https://timelapse.example.com/#top")]
+		[InlineData("https://user:pw@timelapse.example.com")]
+		[InlineData("https://timelapse.example.com\\evil.com")]
+		[InlineData("https://time lapse.example.com")]
+		[InlineData("https://")]
+		public void Rejected(string input) => Assert.False(SettingsStore.TryParseOrigin(input, out _));
+
+		[Fact]
+		public void InvalidValueIsReportedWhenSaving()
+		{
+			List<string> errors = SettingsStore.Validate(Normalized(s => s.Site.PublicOrigin = "https://example.com/path"));
+			Assert.Contains(errors, e => e.StartsWith("Public address", StringComparison.Ordinal));
+			Assert.DoesNotContain(SettingsStore.Validate(Normalized(s => s.Site.PublicOrigin = " https://Example.com/ ")), e => e.StartsWith("Public address", StringComparison.Ordinal));
+		}
+
+		private static Settings Normalized(Action<Settings> configure)
+		{
+			Settings s = new Settings();
+			configure(s);
+			SettingsStore.Normalize(s);
+			return s;
+		}
+	}
 }

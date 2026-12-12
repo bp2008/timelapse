@@ -82,6 +82,11 @@ namespace Timelapse.Config
 		public List<string> TrustedProxies { get; set; } = new List<string>();
 		/// <summary>True to believe the CF-Connecting-IP header from trusted proxies (use when Cloudflare is in front).</summary>
 		public bool UseCfConnectingIp { get; set; } = false;
+		/// <summary>
+		/// Address of the public site as visitors reach it (scheme, host and optional port, e.g. <c>https://timelapse.example.com</c>),
+		/// used for links in the admin console.  Empty = the host name the admin console was opened with, and the public HTTPS port.
+		/// </summary>
+		public string PublicOrigin { get; set; } = "";
 	}
 
 	/// <summary>

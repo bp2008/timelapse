@@ -291,6 +291,7 @@ namespace Timelapse.Config
 			s.Site.Title = (s.Site.Title ?? "").Trim();
 			s.Site.Heading = (s.Site.Heading ?? "").Trim();
 			s.Site.TrustedProxies = CleanList(s.Site.TrustedProxies);
+			s.Site.PublicOrigin = NormalizeOrigin(s.Site.PublicOrigin);
 			s.Admin.Username = string.IsNullOrWhiteSpace(s.Admin.Username) ? "admin" : s.Admin.Username.Trim();
 			s.Admin.PasswordHash ??= "";
 			s.Cameras.RemoveAll(c => c == null);
@@ -365,6 +366,8 @@ namespace Timelapse.Config
 				e.Add("Site title must be at most 100 characters.");
 			if (s.Site.Heading.Length > 200)
 				e.Add("Site heading must be at most 200 characters.");
+			if (s.Site.PublicOrigin.Length > 0 && !TryParseOrigin(s.Site.PublicOrigin, out _))
+				e.Add("Public address must be http:// or https:// followed by a host name and optional port, with no path (e.g. https://timelapse.example.com).");
 			IpAllowList.Parse(s.Site.TrustedProxies, out List<string> badProxies);
 			foreach (string b in badProxies)
 				e.Add("Trusted proxies: \"" + b + "\" is not a valid address, subnet or range.");
@@ -509,6 +512,36 @@ namespace Timelapse.Config
 		{
 			if (port != -1 && (port < 1 || port > 65535))
 				e.Add(name + " must be between 1 and 65535, or -1 to disable.");
+		}
+
+		/// <summary>
+		/// Parses a site origin: http or https, a host, an optional port, and nothing else (a lone trailing "/" is allowed).
+		/// Returns it normalized (lowercase host, no default port, no trailing slash).
+		/// </summary>
+		public static bool TryParseOrigin(string s, out string origin)
+		{
+			origin = null;
+			if (string.IsNullOrEmpty(s) || s.Length > 200 || s.Any(c => char.IsWhiteSpace(c) || char.IsControl(c)))
+				return false;
+			if (!Uri.TryCreate(s, UriKind.Absolute, out Uri u) || (u.Scheme != Uri.UriSchemeHttps && u.Scheme != Uri.UriSchemeHttp))
+				return false;
+			if (u.UserInfo.Length > 0 || u.Query.Length > 0 || u.Fragment.Length > 0 || u.AbsolutePath != "/" || string.IsNullOrEmpty(u.Host))
+				return false;
+			// Reject anything after the authority other than one "/" (Uri would otherwise accept e.g. "https://h/?").
+			string rest = s.Substring(s.IndexOf("//", StringComparison.Ordinal) + 2);
+			int slash = rest.IndexOf('/');
+			if (slash >= 0 && slash != rest.Length - 1)
+				return false;
+			if (rest.Contains('?') || rest.Contains('#') || rest.Contains('@') || rest.Contains('\\'))
+				return false;
+			origin = u.GetLeftPart(UriPartial.Authority);
+			return true;
+		}
+
+		private static string NormalizeOrigin(string s)
+		{
+			s = (s ?? "").Trim();
+			return TryParseOrigin(s, out string o) ? o : s;
 		}
 
 		/// <summary>True if the ID is 1-64 lowercase ASCII letters or digits.</summary>

@@ -50,7 +50,7 @@ textarea { resize: vertical; }
 .field.check { display: grid; grid-template-columns: auto 1fr; column-gap: 10px; align-items: center; }
 .field.check > label { margin: 0; }
 .field.check .help { grid-column: 2; }
-.help { margin: 5px 0 0; color: var(--muted); font-size: .86rem; }
+.help { margin: 5px 0 0; color: var(--muted); font-size: .86rem; overflow-wrap: anywhere; }
 .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 0 18px; }
 .inline { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .inline input { flex: 1 1 220px; width: auto; }
@@ -106,15 +106,36 @@ textarea { resize: vertical; }
 
 /* Cameras */
 .split { display: grid; grid-template-columns: 300px 1fr; gap: 18px; align-items: start; }
-.cam-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; max-height: 65vh; overflow-x: hidden; overflow-y: auto; }
-.cam-list li { display: flex; gap: 4px; align-items: center; border-radius: 9px; padding: 2px; min-width: 0; }
-.cam-list li.selected { background: rgba(90, 169, 255, .14); }
-.cam-list li.hidden-cam .name { color: var(--muted); text-decoration: line-through; }
-.cam-list .pick { flex: 1; min-width: 0; display: flex; justify-content: space-between; gap: 8px; border: 0; background: transparent; text-align: left; padding: 7px 8px; }
-.cam-list .pick .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cam-list .pick code { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 1 auto; max-width: 50%; }
-.cam-list .pick .name { flex: 1 1 auto; }
-.cam-list .mini { flex: none; }
+.split > *, .cols > * { min-width: 0; }
+.cam-list { position: relative; list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; max-height: 65vh; overflow-x: hidden; overflow-y: auto; }
+/* State stripe: green = public, amber = unlisted, grey = hidden. */
+.state-public { --stripe: var(--ok); }
+.state-unlisted { --stripe: var(--warn); }
+.state-hidden { --stripe: #6b7480; }
+.cam-item { position: relative; display: flex; align-items: center; min-width: 0; border-radius: 9px; border-left: 4px solid var(--stripe, transparent); background: rgba(255, 255, 255, .025); transition: transform .15s ease; }
+.cam-item.selected { background: rgba(90, 169, 255, .16); }
+.cam-item.state-hidden .name { color: var(--muted); }
+.cam-list.is-dragging .cam-item { user-select: none; }
+.cam-item.dragging { z-index: 2; transition: none; background: var(--panel2); box-shadow: 0 8px 24px rgba(0, 0, 0, .55); }
+.drag-handle {
+	flex: none; display: flex; align-items: center; justify-content: center; width: 30px; align-self: stretch; padding: 0;
+	border: 0; border-radius: 6px 0 0 6px; background: transparent; color: var(--muted); cursor: grab; touch-action: none;
+}
+.drag-handle:hover { color: var(--text); background: rgba(255, 255, 255, .05); }
+.cam-item.dragging .drag-handle { cursor: grabbing; color: var(--text); }
+.cam-list .pick { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; border: 0; background: transparent; text-align: left; padding: 8px 10px 8px 4px; border-radius: 0 9px 9px 0; }
+.cam-list .pick .name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.flags { flex: none; display: flex; gap: 4px; }
+.ico { display: inline-flex; width: 16px; height: 16px; flex: none; }
+.ico svg { width: 100%; height: 100%; }
+.ico-grip { width: 18px; height: 18px; }
+.ico-hidden { color: #8b949e; }
+.ico-unlisted { color: var(--warn); }
+.ico-lock { color: var(--accent); }
+.cam-legend { list-style: none; display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 12px 0 0; padding: 0; font-size: .82rem; color: var(--muted); }
+.cam-legend li { display: flex; align-items: center; gap: 5px; }
+.cam-legend .swatch { width: 4px; height: 14px; border-radius: 2px; background: var(--stripe, transparent); }
+.cam-links { display: flex; flex-wrap: wrap; gap: 6px 18px; margin-top: 10px; font-weight: 600; }
 .editor-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
 
 dialog.card { color: var(--text); max-width: min(560px, 94vw); box-shadow: 0 24px 60px rgba(0, 0, 0, .7); }
