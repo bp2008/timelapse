@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -47,11 +48,14 @@ namespace Timelapse.Web
 			shellTemplate = assets.GetText("index.html") ?? "<!DOCTYPE html><title>Timelapse Admin</title><p>The admin client is missing from this build.</p>";
 		}
 
-		/// <summary>Applies port/address settings.  The admin port only ever accepts TLS.</summary>
+		/// <summary>
+		/// Applies port/address settings.  The admin console only works over TLS; plain HTTP is accepted on the same port only to
+		/// answer every request with a redirect to HTTPS (see <see cref="RouteAsync"/>).
+		/// </summary>
 		public void ApplyBindings(ServerSettings s)
 		{
 			List<Binding> bindings = new List<Binding>();
-			PublicServer.AddBindings(bindings, s.AdminBindAddresses, s.AdminHttpsPort, AllowedConnectionTypes.https);
+			PublicServer.AddBindings(bindings, s.AdminBindAddresses, s.AdminHttpsPort, AllowedConnectionTypes.httpAndHttps);
 			SetBindings(bindings.ToArray());
 		}
 
@@ -90,10 +94,19 @@ namespace Timelapse.Web
 		{
 			RuntimeConfig rc = SettingsStore.Current;
 			IPAddress peer = IpRange.Normalize(p.TrueRemoteIPAddress);
-			if (!p.TrueSecureConnection || !rc.AdminAllowed.Contains(peer))
+			if (!rc.AdminAllowed.Contains(peer))
 			{
 				Logger.Info("Admin console request refused from " + peer + (p.TrueSecureConnection ? "" : " (not TLS)"));
 				WebCommon.Text(p, "403 Forbidden", "Forbidden.");
+				p.Response.PreventKeepalive();
+				return;
+			}
+			if (!p.TrueSecureConnection)
+			{
+				// Plain HTTP: nothing is served and nothing is read; the only answer is a redirect to the same host and port over TLS.
+				p.Response.FullResponseBytes(Array.Empty<byte>(), null, "302 Found");
+				p.Response.Headers["Location"] = HttpsRedirectUrl(p.Request.Headers.Get("Host"), p.LocalEndPoint);
+				p.Response.Headers["Cache-Control"] = "no-store";
 				p.Response.PreventKeepalive();
 				return;
 			}
@@ -220,6 +233,60 @@ namespace Timelapse.Web
 				}
 			}
 			WebCommon.JsonError(p, "404 Not Found", "Not found.");
+		}
+
+		/// <summary>
+		/// The HTTPS address of the admin console's start page for a plain-HTTP request: the host name from the Host header if it
+		/// is a plain host name or IP address (anything else could make this an open redirect), otherwise the address the client
+		/// connected to; and always the port the client connected to.
+		/// </summary>
+		public static string HttpsRedirectUrl(string hostHeader, IPEndPoint local)
+		{
+			string host = ParseHostHeader(hostHeader);
+			if (host == null)
+			{
+				IPAddress a = local.Address.IsIPv4MappedToIPv6 ? local.Address.MapToIPv4() : local.Address;
+				host = a.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 ? "[" + new IPAddress(a.GetAddressBytes()) + "]" : a.ToString();
+			}
+			return "https://" + host + (local.Port == 443 ? "" : ":" + local.Port.ToString(CultureInfo.InvariantCulture)) + "/";
+		}
+
+		/// <summary>The host part of a Host header ("name", "name:port", "[v6]" or "[v6]:port") if it is valid, else null.</summary>
+		private static string ParseHostHeader(string h)
+		{
+			if (string.IsNullOrEmpty(h) || h.Length > 300)
+				return null;
+			string host, port = null;
+			if (h[0] == '[')
+			{
+				int end = h.IndexOf(']');
+				if (end < 0)
+					return null;
+				if (!IPAddress.TryParse(h.Substring(1, end - 1), out IPAddress v6) || v6.AddressFamily != System.Net.Sockets.AddressFamily.InterNetworkV6)
+					return null;
+				host = "[" + new IPAddress(v6.GetAddressBytes()) + "]"; // drops any zone ID
+				if (end + 1 < h.Length)
+				{
+					if (h[end + 1] != ':')
+						return null;
+					port = h.Substring(end + 2);
+				}
+			}
+			else
+			{
+				int colon = h.IndexOf(':');
+				host = colon < 0 ? h : h.Substring(0, colon);
+				port = colon < 0 ? null : h.Substring(colon + 1);
+				if (host.Length == 0 || host.Length > 253 || host[0] == '.' || host[0] == '-')
+					return null;
+				foreach (char c in host)
+					if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-'))
+						return null;
+				host = host.ToLowerInvariant();
+			}
+			if (port != null && (port.Length == 0 || port.Length > 5 || !port.All(c => c >= '0' && c <= '9')))
+				return null;
+			return host;
 		}
 
 		/// <summary>

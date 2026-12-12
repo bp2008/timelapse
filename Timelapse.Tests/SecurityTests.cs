@@ -122,4 +122,33 @@ namespace Timelapse.Tests
 			Assert.NotEqual(a, b);
 		}
 	}
+
+	public class AdminHttpsRedirectTests
+	{
+		private static readonly System.Net.IPEndPoint Local = new System.Net.IPEndPoint(System.Net.IPAddress.Parse("192.168.1.20"), 44458);
+
+		[Theory]
+		[InlineData("timelapse.example.com:44458", "https://timelapse.example.com:44458/")]
+		[InlineData("Timelapse.Example.com", "https://timelapse.example.com:44458/")]
+		[InlineData("10.0.0.5:44458", "https://10.0.0.5:44458/")]
+		[InlineData("[2001:db8::1]:44458", "https://[2001:db8::1]:44458/")]
+		[InlineData("[fe80::1%25eth0]:44458", "https://[fe80::1]:44458/")]   // zone ID dropped
+		[InlineData(null, "https://192.168.1.20:44458/")]
+		[InlineData("", "https://192.168.1.20:44458/")]
+		[InlineData("evil.com/x", "https://192.168.1.20:44458/")]
+		[InlineData("evil.com@good.com", "https://192.168.1.20:44458/")]
+		[InlineData("evil.com\\@good.com", "https://192.168.1.20:44458/")]
+		[InlineData("good.com:44458/@evil.com", "https://192.168.1.20:44458/")]
+		[InlineData("good.com:abc", "https://192.168.1.20:44458/")]
+		[InlineData("-bad.com", "https://192.168.1.20:44458/")]
+		[InlineData("[::1]junk", "https://192.168.1.20:44458/")]
+		public void RedirectTarget(string host, string expected) => Assert.Equal(expected, Timelapse.Web.AdminServer.HttpsRedirectUrl(host, Local));
+
+		[Fact]
+		public void FallbackUsesTheConnectedAddressAndPort()
+		{
+			Assert.Equal("https://[2001:db8::2]/", Timelapse.Web.AdminServer.HttpsRedirectUrl(null, new System.Net.IPEndPoint(System.Net.IPAddress.Parse("2001:db8::2"), 443)));
+			Assert.Equal("https://10.1.2.3:8443/", Timelapse.Web.AdminServer.HttpsRedirectUrl(null, new System.Net.IPEndPoint(System.Net.IPAddress.Parse("::ffff:10.1.2.3"), 8443)));
+		}
+	}
 }

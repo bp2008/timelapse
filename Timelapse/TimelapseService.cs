@@ -124,7 +124,7 @@ namespace Timelapse
 			if (s.HttpsPort > 0)
 				lines.Add("Public site (HTTPS): https://" + publicHost + ":" + s.HttpsPort + "/");
 			if (s.AdminHttpsPort > 0)
-				lines.Add("Admin console:       https://" + adminHost + ":" + s.AdminHttpsPort + "/  (TLS only; allowed from " + string.Join(", ", s.AdminAllowedIpRanges) + ")");
+				lines.Add("Admin console:       https://" + adminHost + ":" + s.AdminHttpsPort + "/  (TLS only, plain HTTP is redirected; allowed from " + string.Join(", ", s.AdminAllowedIpRanges) + ")");
 			Config.FtpSettings f = rc.Settings.Ftp;
 			lines.Add(f.Enabled
 				? "FTP uploads:         port " + f.Port + ", passive ports " + f.PassivePortFirst + "-" + f.PassivePortLast + ", TLS " + f.TlsMode
