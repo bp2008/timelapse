@@ -160,7 +160,13 @@ namespace Timelapse.Web
 					Manifest(p, rc);
 					return;
 				case "favicon.ico":
-					WebCommon.Redirect(p, AssetUrl("icon.svg"), false);
+					WebCommon.Redirect(p, AssetUrl("favicon-32.png"), false);
+					p.Response.Headers["Cache-Control"] = "public, max-age=86400";
+					return;
+				case "apple-touch-icon.png":
+				case "apple-touch-icon-precomposed.png":
+					// iOS looks for these at the root when a page (or a shared link) has no apple-touch-icon link.
+					WebCommon.Redirect(p, AssetUrl("apple-touch-icon.png"), false);
 					p.Response.Headers["Cache-Control"] = "public, max-age=86400";
 					return;
 			}
@@ -251,11 +257,24 @@ namespace Timelapse.Web
 			{
 				name = rc.Settings.Site.Title,
 				short_name = rc.Settings.Site.Title.Length > 12 ? rc.Settings.Site.Title.Substring(0, 12) : rc.Settings.Site.Title,
+				id = "/",
 				start_url = "/",
+				scope = "/",
 				display = "standalone",
 				background_color = "#0b0d10",
 				theme_color = "#0b0d10",
-				icons = new[] { new { src = AssetUrl("icon.svg"), sizes = "any", type = "image/svg+xml" } },
+				// "any" icons have rounded corners; "maskable" ones fill the square for Android to crop to its own shape.  The
+				// 1024 px versions keep the splash screen sharp on high-density phones.
+				icons = new[]
+				{
+					new { src = AssetUrl("icon.svg"), sizes = "any", type = "image/svg+xml", purpose = "any" },
+					new { src = AssetUrl("icon-192.png"), sizes = "192x192", type = "image/png", purpose = "any" },
+					new { src = AssetUrl("icon-512.png"), sizes = "512x512", type = "image/png", purpose = "any" },
+					new { src = AssetUrl("icon-1024.png"), sizes = "1024x1024", type = "image/png", purpose = "any" },
+					new { src = AssetUrl("icon-maskable-192.png"), sizes = "192x192", type = "image/png", purpose = "maskable" },
+					new { src = AssetUrl("icon-maskable-512.png"), sizes = "512x512", type = "image/png", purpose = "maskable" },
+					new { src = AssetUrl("icon-maskable-1024.png"), sizes = "1024x1024", type = "image/png", purpose = "maskable" },
+				},
 			};
 			byte[] body = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(manifest);
 			p.Response.FullResponseBytes(body, "application/manifest+json; charset=utf-8");
