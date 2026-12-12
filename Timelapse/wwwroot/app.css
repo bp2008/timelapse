@@ -199,6 +199,10 @@ button, select { font: inherit; color: inherit; }
 .tl-hours .minor { opacity: .55; }
 
 /* Calendar popover */
+/* The calendar is inside the top bar, so its z-index only counts within the bar.  While it is open, the bar goes above the
+   export panel (z-index 6), which would otherwise cover the calendar.  Not always: the bar's transparent lower edge would
+   cover the top of the panel and its close button. */
+.topbar:has(> .when > .calendar:not([hidden])) { z-index: 7; }
 .calendar {
 	position: absolute; top: calc(100% + 10px); left: 0; z-index: 10; width: 304px;
 	padding: 12px; border-radius: 14px; background: var(--panel); border: 1px solid var(--border);
