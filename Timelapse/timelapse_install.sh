@@ -14,6 +14,11 @@ set -euo pipefail
 GithubRepo="bp2008/timelapse"
 InstallDir="/opt/timelapse"
 Exe="$InstallDir/Timelapse"
+WorkDir=""
+
+# Removes the download folder on exit.  WorkDir is global because the EXIT trap runs after InstallApp has returned.
+Cleanup () { if [ -n "$WorkDir" ]; then rm -rf -- "$WorkDir"; fi; }
+trap Cleanup EXIT
 
 die () { echo "ERROR: $*" >&2; exit 1; }
 
@@ -61,7 +66,7 @@ InstallApp () {
 	command -v systemctl &> /dev/null || die "systemd is required."
 	command -v sha256sum &> /dev/null || die "sha256sum is required."
 	command -v curl &> /dev/null || die "curl is required."
-	local rid package work base
+	local rid package base
 	rid="$(DetectArch)"
 	package="Timelapse-$rid.tar.gz"
 
@@ -69,20 +74,18 @@ InstallApp () {
 	InstallDotnetIfNotAlready
 
 	echo "Step 2/3: Download the latest release ($package)"
-	work="$(mktemp -d)"
-	trap 'rm -rf "$work"' EXIT
+	WorkDir="$(mktemp -d)"
 	base="https://github.com/$GithubRepo/releases/latest/download"
-	curl -fsSL --proto '=https' --tlsv1.2 -o "$work/$package" "$base/$package" || die "Download failed: $base/$package"
-	curl -fsSL --proto '=https' --tlsv1.2 -o "$work/SHA256SUMS" "$base/SHA256SUMS" || die "Download failed: $base/SHA256SUMS"
-	(cd "$work" && grep " $package\$" SHA256SUMS | sha256sum -c -) || die "Checksum verification failed. Nothing was installed."
-	tar -xzf "$work/$package" -C "$work" Timelapse
-	chmod 0755 "$work/Timelapse"
+	curl -fsSL --proto '=https' --tlsv1.2 -o "$WorkDir/$package" "$base/$package" || die "Download failed: $base/$package"
+	curl -fsSL --proto '=https' --tlsv1.2 -o "$WorkDir/SHA256SUMS" "$base/SHA256SUMS" || die "Download failed: $base/SHA256SUMS"
+	(cd "$WorkDir" && grep " $package\$" SHA256SUMS | sha256sum -c -) || die "Checksum verification failed. Nothing was installed."
+	tar -xzf "$WorkDir/$package" -C "$WorkDir" Timelapse
+	chmod 0755 "$WorkDir/Timelapse"
 
 	echo "Step 3/3: Install and start the service"
 	# The program copies itself to $InstallDir, creates the "timelapse" user and the hardened systemd unit, and (re)starts it.
-	sudo "$work/Timelapse" install
-	echo
-	sudo "$Exe" admin || true
+	# This also prints the addresses and the initial admin credentials.
+	sudo "$WorkDir/Timelapse" install
 	echo
 	echo "Useful commands:"
 	echo "  sudo $Exe admin            admin console address and initial credentials"

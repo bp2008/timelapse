@@ -48,7 +48,7 @@ namespace Timelapse
 			}
 
 			// 1. Service account.
-			if (Run("id", "-u", ServiceUser) != 0)
+			if (Run("id", true, "-u", ServiceUser) != 0)
 			{
 				string nologin = File.Exists("/usr/sbin/nologin") ? "/usr/sbin/nologin" : "/bin/false";
 				if (Run("useradd", "--system", "--user-group", "--no-create-home", "--home-dir", "/var/lib/timelapse", "--shell", nologin, ServiceUser) != 0)

@@ -1,16 +1,18 @@
 // Camera viewer: one camera's archive, with a day timeline, calendar, zoom/pan, and timelapse playback that continues
 // across days and then follows new images live.
 import {
-	el, icon, iconButton, getJSON, HttpError, imageUrl, toast, sleep, clamp,
+	el, icon, iconButton, getJSON, HttpError, imageUrl, toast, clamp,
 	formatDate, formatDateShort, formatTime, formatTimeShort, formatTemp, relativeAge, dayKey, dayOf, secondsOf,
 } from './util.js';
 import { ZoomPan } from './zoom.js';
 import { Timeline } from './timeline.js';
 import { Calendar } from './calendar.js';
 
-const SPEEDS = [0.5, 1, 2, 5, 10, 20, 30]; // frames per second
+const SPEEDS = [0.5, 1, 2, 5, 10, 20, 30, 45, 60]; // maximum frames per second (playback never outruns loading)
 const LIVE_POLL_MS = 30000;
 const DECODED_BUDGET = 600 * 1024 * 1024; // approximate memory for decoded frames kept ready
+const FULL_CONCURRENCY = 6;  // parallel image loads for playback and preloading
+const SCRUB_CONCURRENCY = 2; // while dragging the timeline: at most this many in flight, plus one waiting (the newest position)
 
 export function showViewer(root, cameraId) {
 	document.body.classList.add('page-viewer');
@@ -27,7 +29,7 @@ class FrameLoader {
 		this.entries = new Map(); // ts -> entry, in LRU order
 		this.queue = [];
 		this.active = 0;
-		this.concurrency = 6;
+		this.concurrency = FULL_CONCURRENCY;
 		this.max = 40;
 		this.pinned = null;
 	}
@@ -65,6 +67,12 @@ class FrameLoader {
 			e.resolve(null);
 			return false;
 		});
+	}
+
+	/** Changes how many loads may run at once (loads already running are not interrupted). */
+	setConcurrency(n) {
+		this.concurrency = n;
+		this.pump();
 	}
 
 	pump() {
@@ -132,6 +140,8 @@ class Viewer {
 		this.playing = false;
 		this.playToken = 0;
 		this.showToken = 0;
+		this.navSeq = 0;       // increases with every navigation request and every frame shown by playback
+		this.displayedSeq = 0; // navSeq of the frame on screen; older requests that finish late are not shown
 		this.warmedDays = new Set();
 		const savedFps = +localStorage.getItem('tl.fps');
 		this.fps = SPEEDS.includes(savedFps) ? savedFps : 10;
@@ -331,21 +341,31 @@ class Viewer {
 	// ---------------------------------------------------------------- display
 
 	/** Navigates to a position (stops playback unless asked not to). */
-	async goTo(pos, { keepPlaying = false } = {}) {
+	async goTo(pos, { keepPlaying = false, scrub = false } = {}) {
 		if (!keepPlaying) this.pause();
+		// While scrubbing, keep few loads in flight so the newest position starts soon; the prune below leaves at most
+		// one request waiting, and each new position replaces it.
+		this.loader.setConcurrency(scrub ? SCRUB_CONCURRENCY : FULL_CONCURRENCY);
 		const token = ++this.showToken;
+		const seq = ++this.navSeq;
 		this.cur = pos;
 		this.updateUi();
 		const ts = this.tsOf(pos);
+		// Requests that are queued but not started are obsolete now (e.g. earlier positions while dragging the timeline).
+		// Loads already in progress keep going: if one finishes before this one, it is shown in the meantime, so fast
+		// scrubbing shows a stream of frames instead of nothing until the pointer slows down.
+		this.loader.prune(new Set([ts]));
 		const img = await this.withSpinner(this.loader.load(ts, true), token);
-		if (token !== this.showToken) return;
-		if (img) this.display(img, ts);
-		else toast('The image for ' + formatTime(ts) + ' could not be loaded.', true);
+		if (seq < this.displayedSeq) return; // a newer frame is already on screen
+		if (img) this.display(img, ts, seq);
+		if (token !== this.showToken) return; // superseded: shown above as an intermediate frame, if it was newer
+		if (!img) toast('The image for ' + formatTime(ts) + ' could not be loaded.', true);
 		this.preloadAround(pos);
 	}
 
 	/** Puts a decoded image on screen. */
-	display(img, ts) {
+	display(img, ts, seq) {
+		this.displayedSeq = seq;
 		if (this.shownImg !== img) {
 			img.alt = this.info.name + ', ' + formatDate(ts) + ' ' + formatTime(ts);
 			if (this.shownImg && this.shownImg.parentNode === this.stage) this.stage.replaceChild(img, this.shownImg);
@@ -465,6 +485,7 @@ class Viewer {
 		}
 		this.playing = true;
 		const token = ++this.playToken;
+		this.loader.setConcurrency(FULL_CONCURRENCY);
 		this.viewer.classList.add('playing');
 		this.playBtn.replaceChildren(icon('pause'));
 		this.playBtn.title = 'Pause (Space)';
@@ -476,7 +497,10 @@ class Viewer {
 			this.loadDay(this.cur.day, { warm: this.days.get(this.cur.day).frames[this.cur.i] }).catch(() => { });
 		}
 		this.preloadAhead(this.cur);
-		let last = performance.now();
+		// Frames are due on a fixed schedule (each one period after the previous due time), so delays in timers or
+		// rendering don't add up.  If loading falls behind by more than a frame, the schedule restarts instead of
+		// rushing through the backlog.  Frames are put on screen in an animation frame, in step with the display.
+		let due = 0;
 		while (this.playing && token === this.playToken) {
 			let next;
 			try {
@@ -498,13 +522,14 @@ class Viewer {
 			const showToken = ++this.showToken;
 			const img = await this.withSpinner(this.loader.load(ts, true), showToken);
 			if (token !== this.playToken) return;
-			const wait = last + 1000 / this.fps - performance.now();
-			if (wait > 4) await sleep(wait);
+			const period = 1000 / this.fps;
+			if (performance.now() - due > period) due = performance.now();
+			await untilDue(due);
 			if (token !== this.playToken || showToken !== this.showToken) return;
 			this.cur = next;
 			this.updateUi();
-			if (img) this.display(img, ts);
-			last = performance.now();
+			if (img) this.display(img, ts, ++this.navSeq);
+			due += period;
 			this.preloadAhead(next);
 		}
 		if (token === this.playToken) this.pause();
@@ -568,7 +593,7 @@ class Viewer {
 	seek(i, final) {
 		if (!this.cur) return;
 		if (i === this.cur.i && !final) return;
-		this.goTo({ day: this.cur.day, i });
+		this.goTo({ day: this.cur.day, i }, { scrub: !final });
 	}
 
 	async goLatest() {
@@ -713,6 +738,25 @@ class Viewer {
 }
 
 /** Index of the frame ("HHmmss") nearest to a number of seconds since midnight. */
+/**
+ * Resolves in the first animation frame at or after the given performance.now() time (within half a typical refresh
+ * interval, so a frame that is due just after a refresh doesn't wait a whole extra refresh).  Falls back to a timer when
+ * animation frames are throttled or don't run (hidden or background pages).
+ */
+function untilDue(due) {
+	return new Promise(resolve => {
+		let done = false;
+		const finish = () => { if (!done) { done = true; clearTimeout(timer); resolve(); } };
+		const timer = setTimeout(finish, Math.max(0, due - performance.now()) + 34); // if animation frames are throttled
+		const tick = (t) => {
+			if (done) return;
+			if (t >= due - 7 || performance.now() >= due - 7) finish();
+			else requestAnimationFrame(tick);
+		};
+		requestAnimationFrame(tick);
+	});
+}
+
 function nearest(frames, sec) {
 	let best = 0, bestDiff = Infinity;
 	for (let i = 0; i < frames.length; i++) {

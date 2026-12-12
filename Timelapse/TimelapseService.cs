@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using BPUtil;
 using Timelapse.Config;
 using Timelapse.Ingest;
@@ -116,17 +117,56 @@ namespace Timelapse
 		{
 			ServerSettings s = rc.Settings.Server;
 			List<string> lines = new List<string>();
+			string publicHost = GuessHost(s.PublicBindAddresses);
+			string adminHost = GuessHost(s.AdminBindAddresses);
 			if (s.HttpPort > 0)
-				lines.Add("Public site (HTTP):  http://localhost:" + s.HttpPort + "/");
+				lines.Add("Public site (HTTP):  http://" + publicHost + ":" + s.HttpPort + "/");
 			if (s.HttpsPort > 0)
-				lines.Add("Public site (HTTPS): https://localhost:" + s.HttpsPort + "/");
+				lines.Add("Public site (HTTPS): https://" + publicHost + ":" + s.HttpsPort + "/");
 			if (s.AdminHttpsPort > 0)
-				lines.Add("Admin console:       https://localhost:" + s.AdminHttpsPort + "/  (TLS only; allowed from " + string.Join(", ", s.AdminAllowedIpRanges) + ")");
+				lines.Add("Admin console:       https://" + adminHost + ":" + s.AdminHttpsPort + "/  (TLS only; allowed from " + string.Join(", ", s.AdminAllowedIpRanges) + ")");
 			Config.FtpSettings f = rc.Settings.Ftp;
 			lines.Add(f.Enabled
 				? "FTP uploads:         port " + f.Port + ", passive ports " + f.PassivePortFirst + "-" + f.PassivePortLast + ", TLS " + f.TlsMode
 				: "FTP uploads:         built-in FTP server disabled (enable it in the admin console)");
 			return lines;
+		}
+
+		/// <summary>
+		/// An address other machines can probably use to reach this server: the first specific bind address, else the first
+		/// IPv4 address of an active network interface with a gateway, else "localhost".  For display only.
+		/// </summary>
+		private static string GuessHost(List<string> bindAddresses)
+		{
+			try
+			{
+				foreach (string b in bindAddresses)
+				{
+					if (System.Net.IPAddress.TryParse(b, out System.Net.IPAddress a) && !a.Equals(System.Net.IPAddress.Any) && !a.Equals(System.Net.IPAddress.IPv6Any))
+						return a.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 ? "[" + a + "]" : a.ToString();
+				}
+				string fallback = null;
+				foreach (System.Net.NetworkInformation.NetworkInterface ni in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
+				{
+					if (ni.OperationalStatus != System.Net.NetworkInformation.OperationalStatus.Up || ni.NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.Loopback)
+						continue;
+					System.Net.NetworkInformation.IPInterfaceProperties props = ni.GetIPProperties();
+					bool hasGateway = props.GatewayAddresses.Any(g => !g.Address.Equals(System.Net.IPAddress.Any));
+					foreach (System.Net.NetworkInformation.UnicastIPAddressInformation u in props.UnicastAddresses)
+					{
+						if (u.Address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork || System.Net.IPAddress.IsLoopback(u.Address))
+							continue;
+						if (hasGateway)
+							return u.Address.ToString();
+						fallback ??= u.Address.ToString();
+					}
+				}
+				return fallback ?? "localhost";
+			}
+			catch
+			{
+				return "localhost";
+			}
 		}
 	}
 }
