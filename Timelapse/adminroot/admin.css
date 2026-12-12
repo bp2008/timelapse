@@ -135,6 +135,17 @@ textarea { resize: vertical; }
 .cam-legend { list-style: none; display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 12px 0 0; padding: 0; font-size: .82rem; color: var(--muted); }
 .cam-legend li { display: flex; align-items: center; gap: 5px; }
 .cam-legend .swatch { width: 4px; height: 14px; border-radius: 2px; background: var(--stripe, transparent); }
+.ico-stale { color: var(--danger); }
+/* The camera list's stripe and icons, repeated in the camera editor. */
+.card.editor { border-left: 4px solid var(--stripe, var(--border)); }
+.editor-head .title { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.editor-head .title h2 { overflow: hidden; text-overflow: ellipsis; }
+.editor-head .flags { display: inline-flex; gap: 6px; }
+.field label .marker { margin-left: 7px; vertical-align: -3px; transition: opacity .15s; }
+.field label .marker.off { opacity: .3; }
+.state-note { display: flex; align-items: center; gap: 8px; margin: -4px 0 14px; font-size: .86rem; color: var(--muted); }
+.state-note .swatch { width: 4px; align-self: stretch; min-height: 16px; border-radius: 2px; background: var(--stripe, transparent); flex: none; }
+.stale-now { color: var(--danger); margin-top: -8px; }
 .cam-links { display: flex; flex-wrap: wrap; gap: 6px 18px; margin-top: 10px; font-weight: 600; }
 .editor-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
 

@@ -87,6 +87,7 @@ const ICONS = {
 	hidden: '<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3l18 18"/><path d="M10.6 5.1A10 10 0 0 1 12 5c5 0 9 5 10 7a17 17 0 0 1-3.2 4.2M6.6 6.6C4.4 8 2.8 10.3 2 12c1 2 5 7 10 7 1.6 0 3-.4 4.4-1.1"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/></g>',
 	unlisted: '<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 14a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-1 1"/><path d="M14 10a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l1-1"/></g>',
 	lock: '<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></g>',
+	stale: '<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></g>',
 };
 function svgIcon(name, label) {
 	const span = el('span', { class: 'ico ico-' + name });
@@ -114,6 +115,17 @@ function publicCameraUrl(id) {
 /** Visibility of a camera on the public site: 'hidden', 'unlisted' or 'public'. */
 function cameraState(c) { return !c.visible ? 'hidden' : !c.listed ? 'unlisted' : 'public'; }
 const STATE_LABELS = { hidden: 'Hidden from the public site', unlisted: 'Not listed on the overview page (direct link only)', public: 'Public and listed' };
+const STATE_NAMES = { hidden: 'Hidden', unlisted: 'Unlisted', public: 'Public' };
+const IP_LABEL = 'IP allow list: only some client addresses may see it';
+
+/** Latest status per saved camera ID (from /api/status), for the stale indicator on the Cameras tab.  Null until loaded. */
+let cameraStatus = null;
+/** Describes why a camera is stale, or returns null if it is not (or its status is unknown). */
+function staleLabel(c) {
+	const s = cameraStatus && c.id ? cameraStatus[c.id] : null;
+	if (!s || !s.stale) return null;
+	return 'Stale: ' + (s.latestTime ? 'newest image ' + fmtAge(s.latestTime) : 'no images yet');
+}
 
 function lines(text) { return text.split(/\r?\n/).map(s => s.trim()).filter(s => s.length > 0); }
 function clone(o) { return JSON.parse(JSON.stringify(o)); }
@@ -383,7 +395,8 @@ function renderCameras(main) {
 		el('li', { class: 'state-public' }, el('span', { class: 'swatch' }), 'Public'),
 		el('li', { class: 'state-unlisted' }, el('span', { class: 'swatch' }), svgIcon('unlisted'), 'Unlisted'),
 		el('li', { class: 'state-hidden' }, el('span', { class: 'swatch' }), svgIcon('hidden'), 'Hidden'),
-		el('li', null, svgIcon('lock'), 'IP allow list'));
+		el('li', null, svgIcon('lock'), 'IP allow list'),
+		el('li', null, svgIcon('stale'), 'Stale'));
 	main.append(el('div', { class: 'split' },
 		el('aside', { class: 'card' }, el('h2', { text: 'Cameras' }), list, legend,
 			el('p', { class: 'help', text: 'Drag the handle to change the order on the overview page (or focus it and press ↑ or ↓).' }),
@@ -398,9 +411,11 @@ function renderCameras(main) {
 		pick.title = name + (c.id ? ' (' + c.id + ')' : '');
 		const flags = [];
 		if (st !== 'public') flags.push(svgIcon(st, STATE_LABELS[st]));
-		if (c.allowedIpRanges.length) flags.push(svgIcon('lock', 'Only some client addresses may see it'));
+		if (c.allowedIpRanges.length) flags.push(svgIcon('lock', IP_LABEL));
+		const stale = staleLabel(c);
+		if (stale) flags.push(svgIcon('stale', stale));
 		pick.replaceChildren(el('span', { class: 'name', text: name }), el('span', { class: 'flags' }, ...flags));
-		pick.setAttribute('aria-label', name + (st === 'public' ? '' : ', ' + st) + (c.allowedIpRanges.length ? ', IP restricted' : ''));
+		pick.setAttribute('aria-label', name + (st === 'public' ? '' : ', ' + st) + (c.allowedIpRanges.length ? ', IP restricted' : '') + (stale ? ', stale' : ''));
 		item.querySelector('.drag-handle').setAttribute('aria-label', 'Move ' + name + ' (drag, or press the up and down arrow keys)');
 	}
 
@@ -425,6 +440,8 @@ function renderCameras(main) {
 		});
 		if (focusHandleOf !== undefined && list.children[focusHandleOf]) list.children[focusHandleOf].querySelector('.drag-handle').focus();
 		if (draft.cameras.length === 0) {
+			editor.classList.remove('state-public', 'state-unlisted', 'state-hidden');
+			editor.refreshIndicators = null;
 			editor.replaceChildren(el('p', { class: 'muted', text: 'No cameras yet.' }));
 			return;
 		}
@@ -514,14 +531,23 @@ function renderCameras(main) {
 	}
 
 	redraw();
+	// Stale is worked out from the newest image, so it comes from the status API.  Update the indicators in place when it
+	// arrives, without redrawing the editor (which would take the focus away).
+	api('GET', '/api/status').then(s => {
+		cameraStatus = {};
+		for (const x of s.cameras) cameraStatus[x.id] = { stale: x.stale, latestTime: x.latestTime };
+		if (!list.isConnected) return;
+		draft.cameras.forEach((c, i) => { if (list.children[i]) fillItem(list.children[i], c); });
+		if (editor.refreshIndicators) editor.refreshIndicators();
+	}).catch(() => { });
 }
 
-function renderCameraEditor(box, c, onDelete, onRename) {
+function renderCameraEditor(box, c, onDelete, onChange) {
 	const bind = (input, prop, conv) => {
 		input.addEventListener('input', () => {
 			c[prop] = conv ? conv(input) : input.value;
 			markDirty();
-			if (prop === 'name' || prop === 'id') onRename();
+			if (prop === 'name' || prop === 'id' || prop === 'staleAfterHours') { onChange(); refreshIndicators(); }
 		});
 		return input;
 	};
@@ -529,9 +555,9 @@ function renderCameraEditor(box, c, onDelete, onRename) {
 	const id = bind(el('input', { value: c.id, maxlength: '64', pattern: '[a-z0-9]{1,64}', spellcheck: false, autocapitalize: 'none', required: true }), 'id', i => i.value.trim().toLowerCase());
 	const name = bind(el('input', { value: c.name, maxlength: '100', required: true }), 'name');
 	const visible = el('input', { type: 'checkbox', checked: c.visible });
-	visible.addEventListener('change', () => { c.visible = visible.checked; markDirty(); });
+	visible.addEventListener('change', () => { c.visible = visible.checked; markDirty(); onChange(); refreshIndicators(); });
 	const listed = el('input', { type: 'checkbox', checked: c.listed });
-	listed.addEventListener('change', () => { c.listed = listed.checked; markDirty(); });
+	listed.addEventListener('change', () => { c.listed = listed.checked; markDirty(); onChange(); refreshIndicators(); });
 	const dump = bind(el('input', { value: c.dumpFolder, maxlength: '200', spellcheck: false, placeholder: 'e.g. ' + (c.id || 'camera1') }), 'dumpFolder');
 	const tz = bind(el('input', { value: c.timeZone, list: 'tz-list', spellcheck: false, placeholder: settings.serverTimeZone }), 'timeZone');
 	let tzList = document.getElementById('tz-list');
@@ -573,21 +599,64 @@ function renderCameraEditor(box, c, onDelete, onRename) {
 	const staleHours = bind(el('input', { type: 'number', min: '0', max: '8760', step: '0.5', value: String(c.staleAfterHours) }), 'staleAfterHours', i => parseFloat(i.value) || 0);
 	const ips = el('textarea', { rows: '4', spellcheck: false, class: 'mono', placeholder: 'One per line: 203.0.113.7, 192.168.1.0/24, 10.0.0.5-10.0.0.20, 2001:db8::/32' });
 	ips.value = c.allowedIpRanges.join('\n');
-	ips.addEventListener('input', () => { c.allowedIpRanges = lines(ips.value); markDirty(); });
+	ips.addEventListener('input', () => { c.allowedIpRanges = lines(ips.value); markDirty(); onChange(); refreshIndicators(); });
 
 	const del = el('button', { type: 'button', class: 'danger', text: 'Remove camera', onclick: () => {
 		if (confirm('Remove "' + c.name + '" from the configuration?  Its archived images are not deleted.')) onDelete();
 	} });
 	const preview = c.id && !isNew ? el('a', { href: '/img/' + encodeURIComponent(c.id) + '/latest.jpg', target: '_blank', rel: 'noopener', text: 'Open newest image' }) : null;
 
+	// The camera list's colors and icons, repeated next to the settings they come from.  Each icon is shown dimmed while its
+	// condition is off, so its meaning can be learned here; the editor's left edge has the list's stripe color.
+	const headFlags = el('span', { class: 'flags' });
+	const title = el('h2', { text: c.name || 'Camera' });
+	const visibleField = checkField('Visible on the public site', visible, 'Hidden cameras get a 404 everywhere, but still archive uploads.');
+	const listedField = checkField('Listed on the overview page', listed, 'Unlisted cameras are reachable only by direct link.');
+	const ipsField = field('Allowed client addresses', ips, 'If not empty, only these addresses can see this camera; everyone else gets a 404 as if it did not exist.  The client address comes from the TCP connection, or from forwarding headers sent by a trusted proxy (Site tab).');
+	const staleField = field('Stale after (hours)', staleHours, '0 = never stale.');
+	const marker = (f, name, label) => {
+		const ico = svgIcon(name, label);
+		ico.classList.add('marker');
+		f.querySelector('label').append(ico);
+		return ico;
+	};
+	const hiddenIco = marker(visibleField, 'hidden', 'In the camera list, this icon and a grey stripe mean the camera is hidden');
+	const unlistedIco = marker(listedField, 'unlisted', 'In the camera list, this icon and an amber stripe mean the camera is unlisted');
+	const lockIco = marker(ipsField, 'lock', 'In the camera list, this icon means the camera has an IP allow list');
+	const staleIco = marker(staleField, 'stale', 'In the camera list, this icon means the camera is stale: its newest image is older than this');
+	const swatch = el('span', { class: 'swatch' });
+	const stateText = el('span');
+	const stateNote = el('p', { class: 'state-note' }, swatch, stateText);
+	const staleNote = el('p', { class: 'help stale-now' });
+	function refreshIndicators() {
+		const st = cameraState(c);
+		const stale = staleLabel(c);
+		box.classList.remove('state-public', 'state-unlisted', 'state-hidden');
+		box.classList.add('state-' + st);
+		hiddenIco.classList.toggle('off', st !== 'hidden');
+		unlistedIco.classList.toggle('off', st !== 'unlisted');
+		lockIco.classList.toggle('off', !c.allowedIpRanges.length);
+		staleIco.classList.toggle('off', !stale);
+		stateNote.className = 'state-note state-' + st;
+		stateText.textContent = 'Camera list: ' + STATE_NAMES[st] + ' (' + { public: 'green', unlisted: 'amber', hidden: 'grey' }[st] + ' stripe).  ' + STATE_LABELS[st] + '.';
+		staleNote.textContent = stale ? stale + '.  Uses the saved setting.' : '';
+		staleNote.hidden = !stale;
+		const flags = [];
+		if (st !== 'public') flags.push(svgIcon(st, STATE_LABELS[st]));
+		if (c.allowedIpRanges.length) flags.push(svgIcon('lock', IP_LABEL));
+		if (stale) flags.push(svgIcon('stale', stale));
+		headFlags.replaceChildren(...flags);
+	}
+	box.refreshIndicators = refreshIndicators;
+	refreshIndicators();
+
 	box.replaceChildren(
-		el('div', { class: 'editor-head' }, el('h2', { text: c.name || 'Camera' }), preview),
+		el('div', { class: 'editor-head' }, el('div', { class: 'title' }, title, headFlags), preview),
 		el('div', { class: 'cols' },
 			field('ID', id, 'Lowercase letters and digits.  Appears in URLs (/' + (c.id || 'id') + ') and names the archive folder; changing it does not move existing images.'),
 			field('Name', name)),
-		el('div', { class: 'cols' },
-			checkField('Visible on the public site', visible, 'Hidden cameras get a 404 everywhere, but still archive uploads.'),
-			checkField('Listed on the overview page', listed, 'Unlisted cameras are reachable only by direct link.')),
+		el('div', { class: 'cols' }, visibleField, listedField),
+		stateNote,
 		el('h3', { text: 'Uploads' }),
 		el('div', { class: 'cols' },
 			field('Upload folder', dump, 'For uploads placed by another program (e.g. a separate FTP server), relative to the image dump root (' + settings.storage.imageDumpRoot + ').  Empty = no folder.  The built-in FTP server does not need this: create an account for the camera on the FTP tab.'),
@@ -598,9 +667,10 @@ function renderCameraEditor(box, c, onDelete, onRename) {
 		el('h3', { text: 'Display' }),
 		el('div', { class: 'cols' },
 			field('Stale message', stale, 'Shown over the camera’s tile when its newest image is too old.'),
-			field('Stale after (hours)', staleHours, '0 = never stale.')),
+			staleField),
+		staleNote,
 		el('h3', { text: 'Access' }),
-		field('Allowed client addresses', ips, 'If not empty, only these addresses can see this camera; everyone else gets a 404 as if it did not exist.  The client address comes from the TCP connection, or from forwarding headers sent by a trusted proxy (Site tab).'),
+		ipsField,
 		el('div', { class: 'actions end' }, del));
 }
 
