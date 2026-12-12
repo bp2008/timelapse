@@ -10,6 +10,9 @@ import { Calendar } from './calendar.js';
 import { YearView } from './yearview.js';
 
 const SPEEDS = [0.5, 1, 2, 5, 10, 20, 30, 45, 60]; // maximum frames per second (playback never outruns loading)
+// Which images playback shows: every one, or one per clock hour or calendar day (the nearest to the time of the image
+// playback started from: its minutes and seconds past the hour, or its time of day).
+const STEPS = { all: 'All images', hour: 'Hourly', day: 'Daily' };
 const LIVE_POLL_MS = 30000;
 const DECODED_BUDGET = 600 * 1024 * 1024; // approximate memory for decoded frames kept ready
 const FULL_CONCURRENCY = 6;  // parallel image loads for playback and preloading
@@ -147,6 +150,9 @@ class Viewer {
 		this.warmedDays = new Set();
 		const savedFps = +localStorage.getItem('tl.fps');
 		this.fps = SPEEDS.includes(savedFps) ? savedFps : 10;
+		const savedStep = localStorage.getItem('tl.step');
+		this.step = Object.hasOwn(STEPS, savedStep) ? savedStep : 'all';
+		this.anchor = 0; // seconds since midnight that hourly and daily playback aim for (set when playback starts)
 		this.clockSkew = 0;
 	}
 
@@ -229,6 +235,10 @@ class Viewer {
 		this.speedSel = el('select', { class: 'speed', 'aria-label': 'Playback speed', title: 'Playback speed ([ and ])' });
 		for (const s of SPEEDS) this.speedSel.append(el('option', { value: String(s), text: s + ' fps', selected: s === this.fps }));
 		this.speedSel.addEventListener('change', () => this.setFps(+this.speedSel.value));
+		this.stepSel = el('select', { class: 'speed step', 'aria-label': 'Images to play' });
+		for (const [k, v] of Object.entries(STEPS)) this.stepSel.append(el('option', { value: k, text: v, selected: k === this.step }));
+		this.stepSel.addEventListener('change', () => this.setStep(this.stepSel.value));
+		this.updateStepTitle();
 
 		this.zoomBtn = iconButton('zoomReset', 'Reset zoom (0)', () => this.zp.reset());
 		this.zoomBtn.disabled = true;
@@ -239,7 +249,7 @@ class Viewer {
 		const helpBtn = iconButton('help', 'Keyboard shortcuts (?)', () => this.showHelp(), 'hide-narrow');
 
 		const transport = el('div', { class: 'transport' }, this.prevDayBtn, this.prevBtn, this.playBtn, this.nextBtn, this.nextDayBtn);
-		const left = el('div', { class: 'ctl-left' }, this.speedSel);
+		const left = el('div', { class: 'ctl-left' }, this.speedSel, this.stepSel);
 		const right = el('div', { class: 'ctl-right' }, this.zoomBtn, this.downloadLink, this.fsBtn, helpBtn);
 		this.controls = el('footer', { class: 'controls' }, this.timeline.element, el('div', { class: 'ctl-row' }, left, transport, right));
 
@@ -277,13 +287,13 @@ class Viewer {
 		const url = '/api/cameras/' + this.cameraId + '/day/' + day + (warm ? '?warm=' + warm : '');
 		const p = getJSON(url).then(d => {
 			this.days.set(day, d);
-			this.dayRequests.delete(day);
+			if (this.dayRequests.get(day) === p) this.dayRequests.delete(day);
 			return d;
 		}, err => {
-			this.dayRequests.delete(day);
+			if (this.dayRequests.get(day) === p) this.dayRequests.delete(day);
 			throw err;
 		});
-		if (!fresh && !warm) this.dayRequests.set(day, p);
+		if (!fresh) this.dayRequests.set(day, p);
 		return p;
 	}
 
@@ -322,21 +332,50 @@ class Viewer {
 		return null;
 	}
 
-	/** Upcoming frame timestamps using only day lists already loaded; also reports the next day to fetch, if any. */
+	/**
+	 * The position playback shows after pos (every image, or one per hour or day; see STEPS), using only day lists already
+	 * loaded.  Returns { pos }, { needDay } (load that day's list and ask again), or {} at the end of the archive.
+	 */
+	nextLoaded(pos) {
+		let d = this.days.get(pos.day);
+		if (this.step === 'all' && pos.i + 1 < d.frames.length) return { pos: { day: pos.day, i: pos.i + 1 } };
+		if (this.step === 'hour') {
+			const j = nextHourStart(d.frames, pos.i);
+			if (j >= 0) return { pos: { day: pos.day, i: pickInHour(d.frames, j, this.anchor % 3600) } };
+		}
+		for (let hops = 0; hops < 1000; hops++) {
+			const day = d.next;
+			if (!day) return {};
+			d = this.days.get(day);
+			if (!d) return { needDay: day };
+			if (d.frames.length) {
+				const i = this.step === 'day' ? nearest(d.frames, this.anchor) : this.step === 'hour' ? pickInHour(d.frames, 0, this.anchor % 3600) : 0;
+				return { pos: { day, i } };
+			}
+		}
+		return {};
+	}
+
+	/** The next position for playback (see nextLoaded), loading day lists as needed.  Null at the end of the archive. */
+	async advance(pos) {
+		for (;;) {
+			const r = this.nextLoaded(pos);
+			if (!r.needDay) return r.pos || null;
+			const warm = this.step === 'all' && !this.warmedDays.has(r.needDay);
+			if (warm) this.warmedDays.add(r.needDay);
+			await this.loadDay(r.needDay, warm ? { warm: '1' } : {});
+		}
+	}
+
+	/** Upcoming playback timestamps using only day lists already loaded; also reports the next day to fetch, if any. */
 	peekAhead(pos, n) {
 		const out = [];
-		let day = pos.day, d = this.days.get(day), i = pos.i;
 		let needDay = null;
 		while (out.length < n) {
-			i++;
-			if (i >= d.frames.length) {
-				if (!d.next) break;
-				const nd = this.days.get(d.next);
-				if (!nd) { needDay = d.next; break; }
-				day = d.next; d = nd; i = -1;
-				continue;
-			}
-			out.push(dayKey(day) + d.frames[i]);
+			const r = this.nextLoaded(pos);
+			if (!r.pos) { needDay = r.needDay || null; break; }
+			pos = r.pos;
+			out.push(this.tsOf(pos));
 		}
 		return { list: out, needDay };
 	}
@@ -447,8 +486,9 @@ class Viewer {
 		}, this.playing ? 1500 : 300);
 	}
 
-	/** Preloads a few frames on each side of a paused position. */
+	/** Preloads a few frames on each side of a paused position (ahead: the frames that playing would show next). */
 	preloadAround(pos) {
+		if (!this.playing) this.anchor = secondsOf(this.days.get(pos.day).frames[pos.i]); // where playing from here would aim
 		const keep = new Set([this.tsOf(pos)]);
 		const { list } = this.peekAhead(pos, 4);
 		for (const ts of list) { keep.add(ts); this.loader.load(ts, false); }
@@ -470,9 +510,15 @@ class Viewer {
 		this.loader.prune(keep);
 		for (const ts of list) this.loader.load(ts, false);
 		if (needDay && !this.dayRequests.has(needDay)) {
-			const warm = this.warmedDays.has(needDay) ? null : '1';
-			this.warmedDays.add(needDay);
-			this.loadDay(needDay, warm ? { warm } : {}).catch(() => { });
+			// Reading a whole day ahead on the server only helps when every image of it is shown.
+			const warm = this.step === 'all' && !this.warmedDays.has(needDay) ? '1' : null;
+			if (warm) this.warmedDays.add(needDay);
+			// Hourly and daily playback may need many day lists for a few seconds of playback: when this one arrives, look
+			// further ahead (and fetch the next list) without waiting for the next frame.
+			const token = this.playToken;
+			this.loadDay(needDay, warm ? { warm } : {}).then(() => {
+				if (this.playing && token === this.playToken && this.cur) this.preloadAhead(this.cur);
+			}, () => { });
 		}
 	}
 
@@ -494,8 +540,10 @@ class Viewer {
 		this.playBtn.title = 'Pause (Space)';
 		this.playBtn.setAttribute('aria-label', 'Pause');
 		this.poke();
+		this.anchor = secondsOf(this.days.get(this.cur.day).frames[this.cur.i]);
+		this.updateStepTitle();
 		// Ask the server to start reading this day from the current frame onward.
-		if (!this.warmedDays.has(this.cur.day)) {
+		if (this.step === 'all' && !this.warmedDays.has(this.cur.day)) {
 			this.warmedDays.add(this.cur.day);
 			this.loadDay(this.cur.day, { warm: this.days.get(this.cur.day).frames[this.cur.i] }).catch(() => { });
 		}
@@ -510,7 +558,7 @@ class Viewer {
 		while (this.playing && token === this.playToken) {
 			let next;
 			try {
-				next = await this.neighbor(this.cur, 1, true);
+				next = await this.advance(this.cur);
 			}
 			catch (e) {
 				toast('Playback stopped: ' + e.message, true);
@@ -521,7 +569,7 @@ class Viewer {
 				// End of the archive: check for anything newer, otherwise stop here and follow live.
 				await this.pollLatest(true);
 				if (token !== this.playToken) return;
-				next = await this.neighbor(this.cur, 1, true).catch(() => null);
+				next = await this.advance(this.cur).catch(() => null);
 				if (!next) break;
 			}
 			const ts = this.tsOf(next);
@@ -550,6 +598,7 @@ class Viewer {
 		this.playBtn.title = 'Play (Space)';
 		this.playBtn.setAttribute('aria-label', 'Play');
 		this.warmedDays.clear();
+		this.updateStepTitle();
 		if (this.cur) {
 			this.scheduleUrlUpdate();
 			this.preloadAround(this.cur);
@@ -561,6 +610,33 @@ class Viewer {
 		this.speedSel.value = String(f);
 		localStorage.setItem('tl.fps', String(f));
 		this.paceWake.fn?.(); // playback waiting for its next frame re-checks against the new period
+	}
+
+	/** Chooses which images playback shows (a key of STEPS).  While playing, hourly and daily aim for the frame on screen. */
+	setStep(step, announce) {
+		this.step = step;
+		this.stepSel.value = step;
+		localStorage.setItem('tl.step', step);
+		if (this.playing && this.cur) {
+			this.anchor = secondsOf(this.days.get(this.cur.day).frames[this.cur.i]);
+			this.warmedDays.clear();
+			this.preloadAhead(this.cur);
+		}
+		else if (this.cur) this.preloadAround(this.cur);
+		this.updateStepTitle();
+		if (announce) toast(this.stepSel.title);
+	}
+
+	cycleStep() {
+		const keys = Object.keys(STEPS);
+		this.setStep(keys[(keys.indexOf(this.step) + 1) % keys.length], true);
+	}
+
+	updateStepTitle() {
+		const hms = hmsOf(this.anchor);
+		this.stepSel.title = this.step === 'day' ? 'Daily: one image per day' + (this.playing ? ', the nearest to ' + formatTimeShort('20000101' + hms) : ', the nearest to the time playback starts from') + ' (S)'
+			: this.step === 'hour' ? 'Hourly: one image per hour' + (this.playing ? ', the nearest to ' + hms.substring(2, 4) + ':' + hms.substring(4) + ' past the hour' : ', the nearest to the minutes past the hour playback starts from') + ' (S)'
+				: 'All images (S)';
 	}
 
 	changeSpeed(dir) {
@@ -699,6 +775,7 @@ class Viewer {
 				['Home / End', 'First / last image of the day'],
 				['L', 'Newest image'],
 				['[ ]', 'Slower / faster'],
+				['S', 'Play all images / hourly / daily'],
 				['C', 'Calendar'],
 				['Y', 'Whole-year calendar'],
 				['+ − 0', 'Zoom in / out / reset'],
@@ -741,6 +818,7 @@ class Viewer {
 			case 'l': case 'L': this.goLatest(); break;
 			case '[': this.changeSpeed(-1); break;
 			case ']': this.changeSpeed(1); break;
+			case 's': case 'S': this.cycleStep(); break;
 			case 'c': case 'C': case 'd': this.toggleCalendar(); break;
 			case 'y': case 'Y': this.openYearView(); break;
 			case 'f': case 'F': this.toggleFullscreen(); break;
@@ -782,6 +860,32 @@ function untilDue(getDue, wake) {
 		arm();
 		requestAnimationFrame(tick);
 	});
+}
+
+/** "HHmmss" for a number of seconds since midnight. */
+function hmsOf(sec) {
+	const p = n => String(n).padStart(2, '0');
+	return p(Math.floor(sec / 3600)) + p(Math.floor(sec / 60) % 60) + p(sec % 60);
+}
+
+/** Index of the first frame after frames[i] that is in a later clock hour, or -1. */
+function nextHourStart(frames, i) {
+	const h = frames[i].substring(0, 2);
+	let j = i + 1;
+	while (j < frames.length && frames[j].substring(0, 2) === h) j++;
+	return j < frames.length ? j : -1;
+}
+
+/** Of the frames in the clock hour starting at index j, the index of the one nearest to offset seconds past the hour. */
+function pickInHour(frames, j, offset) {
+	const h = frames[j].substring(0, 2);
+	const target = (+h) * 3600 + offset;
+	let best = j, bestDiff = Infinity;
+	for (let k = j; k < frames.length && frames[k].substring(0, 2) === h; k++) {
+		const diff = Math.abs(secondsOf(frames[k]) - target);
+		if (diff < bestDiff) { best = k; bestDiff = diff; }
+	}
+	return best;
 }
 
 /** Index of the frame ("HHmmss") nearest to a number of seconds since midnight. */

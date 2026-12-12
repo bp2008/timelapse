@@ -3,7 +3,7 @@
 A small, self-contained web server that archives photos uploaded by IP cameras (typically over FTP) and presents them as a fast, browsable, auto-playing timelapse.
 
 - **Overview page** with the newest image from every listed camera, refreshed automatically.
-- **Camera viewer** with a 24-hour timeline, month and whole-year calendars that only offer days with images, auto-play at up to 60 frames per second that crosses day boundaries without stalling, and a live mode that follows new uploads.
+- **Camera viewer** with a 24-hour timeline, month and whole-year calendars that only offer days with images, auto-play at up to 60 frames per second that crosses day boundaries without stalling, and a live mode that follows new uploads. Auto-play can show every image, or skip ahead with one image per hour or one per day (the nearest to the time of day playback started from), to watch weeks or seasons go by.
 - **Zoom and pan** with the mouse wheel, by dragging, by pinching, or by double-tapping. Swipe to step between frames on touch screens. Full keyboard control (press `?` in the viewer).
 - **Per-camera IP allow-lists** for sensitive cameras. Other visitors get a 404, exactly as if the camera did not exist.
 - **Built-in FTP upload server** (optional): each account uploads for one camera, and every image is checked and archived the moment its upload finishes. FTPS (AUTH TLS), passive mode only, automatic blocking of addresses that keep failing to log in, and daily logs. Uploads placed in folders by any other FTP server still work.

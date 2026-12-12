@@ -308,10 +308,15 @@ dialog.help h2 { margin: 0 0 12px; font-size: 1.1rem; }
 	.iconbtn.play { width: 50px; height: 50px; margin: 0 4px; }
 	.speed { height: 34px; padding: 0 6px; }
 }
+/* Phones: the speed and image selectors share a row with the buttons on the right; the transport buttons get their own. */
+@media (max-width: 560px) {
+	.ctl-row { grid-template-columns: 1fr auto; grid-template-areas: "left right" "transport transport"; row-gap: 2px; }
+	.ctl-left { grid-area: left; }
+	.ctl-right { grid-area: right; }
+	.transport { grid-area: transport; justify-content: center; }
+}
 @media (max-width: 400px) {
-	.ctl-row { grid-template-columns: auto 1fr auto; }
-	.transport { justify-content: center; }
-	.transport .iconbtn:not(.play) { width: 34px; }
+	.transport .iconbtn:not(.play) { width: 40px; }
 }
 @media (hover: none) {
 	.tl-hover { display: none; }
