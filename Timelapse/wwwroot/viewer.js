@@ -140,6 +140,7 @@ class Viewer {
 		this.playing = false;
 		this.playToken = 0;
 		this.showToken = 0;
+		this.paceWake = { fn: null }; // re-checks the playback wait when the speed changes or playback stops
 		this.navSeq = 0;       // increases with every navigation request and every frame shown by playback
 		this.displayedSeq = 0; // navSeq of the frame on screen; older requests that finish late are not shown
 		this.warmedDays = new Set();
@@ -500,7 +501,10 @@ class Viewer {
 		// Frames are due on a fixed schedule (each one period after the previous due time), so delays in timers or
 		// rendering don't add up.  If loading falls behind by more than a frame, the schedule restarts instead of
 		// rushing through the backlog.  Frames are put on screen in an animation frame, in step with the display.
-		let due = 0;
+		// The period is read while waiting, so a speed change applies at once: time already waited counts toward the
+		// new period, and if that is already longer, the next frame is shown immediately.
+		let base = -Infinity; // the time the frame on screen was due
+		const dueTime = () => token === this.playToken ? base + 1000 / this.fps : -Infinity;
 		while (this.playing && token === this.playToken) {
 			let next;
 			try {
@@ -522,14 +526,13 @@ class Viewer {
 			const showToken = ++this.showToken;
 			const img = await this.withSpinner(this.loader.load(ts, true), showToken);
 			if (token !== this.playToken) return;
-			const period = 1000 / this.fps;
-			if (performance.now() - due > period) due = performance.now();
-			await untilDue(due);
+			if (performance.now() - dueTime() > 1000 / this.fps) base = performance.now() - 1000 / this.fps;
+			await untilDue(dueTime, this.paceWake);
 			if (token !== this.playToken || showToken !== this.showToken) return;
+			base = dueTime();
 			this.cur = next;
 			this.updateUi();
 			if (img) this.display(img, ts, ++this.navSeq);
-			due += period;
 			this.preloadAhead(next);
 		}
 		if (token === this.playToken) this.pause();
@@ -539,6 +542,7 @@ class Viewer {
 		if (!this.playing) return;
 		this.playing = false;
 		this.playToken++;
+		this.paceWake.fn?.();
 		this.viewer.classList.remove('playing', 'controls-hidden');
 		this.playBtn.replaceChildren(icon('play'));
 		this.playBtn.title = 'Play (Space)';
@@ -554,6 +558,7 @@ class Viewer {
 		this.fps = f;
 		this.speedSel.value = String(f);
 		localStorage.setItem('tl.fps', String(f));
+		this.paceWake.fn?.(); // playback waiting for its next frame re-checks against the new period
 	}
 
 	changeSpeed(dir) {
@@ -737,26 +742,37 @@ class Viewer {
 	}
 }
 
-/** Index of the frame ("HHmmss") nearest to a number of seconds since midnight. */
 /**
- * Resolves in the first animation frame at or after the given performance.now() time (within half a typical refresh
- * interval, so a frame that is due just after a refresh doesn't wait a whole extra refresh).  Falls back to a timer when
- * animation frames are throttled or don't run (hidden or background pages).
+ * Resolves in the first animation frame at or after the time getDue() returns (a performance.now() time; within half a
+ * typical refresh interval, so a frame that is due just after a refresh doesn't wait a whole extra refresh).  getDue is
+ * read again on every check, and calling wake.fn() checks immediately, so the due time may change while waiting.  Falls
+ * back to a timer when animation frames are throttled or don't run (hidden or background pages).
  */
-function untilDue(due) {
+function untilDue(getDue, wake) {
 	return new Promise(resolve => {
-		let done = false;
-		const finish = () => { if (!done) { done = true; clearTimeout(timer); resolve(); } };
-		const timer = setTimeout(finish, Math.max(0, due - performance.now()) + 34); // if animation frames are throttled
-		const tick = (t) => {
-			if (done) return;
-			if (t >= due - 7 || performance.now() >= due - 7) finish();
-			else requestAnimationFrame(tick);
+		let done = false, timer = 0;
+		const check = () => {
+			if (done) return true;
+			if (performance.now() < getDue() - 7) return false;
+			done = true;
+			clearTimeout(timer);
+			if (wake.fn === recheck) wake.fn = null;
+			resolve();
+			return true;
 		};
+		const arm = () => { // fallback timer, in case animation frames are throttled
+			clearTimeout(timer);
+			timer = setTimeout(() => { if (!check()) arm(); }, Math.max(0, getDue() - performance.now()) + 34);
+		};
+		const recheck = () => { if (!check()) arm(); };
+		const tick = () => { if (!check()) requestAnimationFrame(tick); };
+		wake.fn = recheck;
+		arm();
 		requestAnimationFrame(tick);
 	});
 }
 
+/** Index of the frame ("HHmmss") nearest to a number of seconds since midnight. */
 function nearest(frames, sec) {
 	let best = 0, bestDiff = Infinity;
 	for (let i = 0; i < frames.length; i++) {
