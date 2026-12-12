@@ -7,6 +7,7 @@ import {
 import { ZoomPan } from './zoom.js';
 import { Timeline } from './timeline.js';
 import { Calendar } from './calendar.js';
+import { YearView } from './yearview.js';
 
 const SPEEDS = [0.5, 1, 2, 5, 10, 20, 30, 45, 60]; // maximum frames per second (playback never outruns loading)
 const LIVE_POLL_MS = 30000;
@@ -164,7 +165,7 @@ class Viewer {
 		this.nameEl.textContent = this.info.name;
 		this.siteTitle = this.info.title || '';
 		this.restrictedEl.hidden = !this.info.restricted;
-		getJSON('/api/cameras/' + this.cameraId + '/days').then(d => this.calendar.setMonths(d.months)).catch(() => { });
+		getJSON('/api/cameras/' + this.cameraId + '/days').then(d => { this.calendar.setMonths(d.months); this.yearView.refresh(); }).catch(() => { });
 
 		const t = new URLSearchParams(location.search).get('t');
 		let start = null;
@@ -198,7 +199,8 @@ class Viewer {
 		this.liveBtn = el('button', { type: 'button', class: 'live-btn', title: 'Jump to the newest image (L)', onclick: () => this.goLatest() });
 		this.liveBtn.append(icon('live'), this.liveText = el('span'));
 
-		this.calendar = new Calendar({ onPick: day => this.pickDay(day) });
+		this.calendar = new Calendar({ onPick: day => this.pickDay(day), onYearView: () => this.openYearView() });
+		this.yearView = new YearView({ calendar: this.calendar, onPick: day => this.pickDay(day) });
 		const when = el('div', { class: 'when' }, this.dateBtn, this.timeText, this.tempText, this.calendar.element);
 		this.topbar = el('header', { class: 'topbar' }, back, el('div', { class: 'cam-title' }, this.nameEl, this.restrictedEl), when, this.liveBtn);
 
@@ -660,6 +662,14 @@ class Viewer {
 		this.calendar.toggle(this.dateBtn, this.cur.day);
 	}
 
+	openYearView() {
+		if (!this.cur) return;
+		this.pause();
+		this.calendar.close();
+		if (!this.yearView.element.isConnected) this.viewer.append(this.yearView.element);
+		this.yearView.open(this.cur.day, this.dateBtn);
+	}
+
 	toggleFullscreen() {
 		if (document.fullscreenElement) document.exitFullscreen();
 		else this.viewer.requestFullscreen().catch(() => { });
@@ -690,6 +700,7 @@ class Viewer {
 				['L', 'Newest image'],
 				['[ ]', 'Slower / faster'],
 				['C', 'Calendar'],
+				['Y', 'Whole-year calendar'],
 				['+ − 0', 'Zoom in / out / reset'],
 				['F', 'Full screen'],
 				['Wheel, drag, pinch', 'Zoom and pan the image'],
@@ -711,7 +722,7 @@ class Viewer {
 		if (e.ctrlKey || e.metaKey || e.altKey) return;
 		const t = e.target;
 		if (t && (t.tagName === 'INPUT' || t.tagName === 'SELECT' || t.tagName === 'TEXTAREA')) return;
-		if (this.calendar.isOpen || (this.helpDialog && this.helpDialog.open)) return;
+		if (this.calendar.isOpen || this.yearView.isOpen || (this.helpDialog && this.helpDialog.open)) return;
 		const onButton = t && (t.tagName === 'BUTTON' || t.tagName === 'A');
 		this.poke();
 		let handled = true;
@@ -731,6 +742,7 @@ class Viewer {
 			case '[': this.changeSpeed(-1); break;
 			case ']': this.changeSpeed(1); break;
 			case 'c': case 'C': case 'd': this.toggleCalendar(); break;
+			case 'y': case 'Y': this.openYearView(); break;
 			case 'f': case 'F': this.toggleFullscreen(); break;
 			case '+': case '=': this.zp.zoomCenter(1.5); break;
 			case '-': case '_': this.zp.zoomCenter(1 / 1.5); break;

@@ -212,6 +212,11 @@ namespace Timelapse.Web
 					case "test-timestamp":
 						await TestTimestampAsync(p, ct).ConfigureAwait(false);
 						return;
+					case "clear-caches":
+						Logger.Info("Caches cleared from the admin console by " + session.Username + "; rescanning the image archive.");
+						archives.ClearCaches();
+						WebCommon.Json(p, new { ok = true });
+						return;
 				}
 			}
 			WebCommon.JsonError(p, "404 Not Found", "Not found.");
@@ -562,6 +567,8 @@ namespace Timelapse.Web
 					listed = c.Settings.Listed,
 					restricted = c.IsRestricted,
 					scanned = a.Scanned,
+					rescanning = a.Rebuilding,
+					dayListFromCache = a.LoadedFromCache,
 					days = days.Length,
 					firstDay = days.Length > 0 ? BundleKey.FormatDay(days[0]) : null,
 					lastDay = days.Length > 0 ? BundleKey.FormatDay(days[^1]) : null,

@@ -219,6 +219,49 @@ button, select { font: inherit; color: inherit; }
 .cal-day.today { box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .35); }
 .cal-day.selected { background: var(--accent); color: var(--accent-ink); }
 
+/* Whole-year calendar.  --u (one day cell, in px) is set by script to fit the window. */
+dialog.yearview {
+	--u: 24px;
+	position: fixed; inset: 0; width: 100%; height: 100%; max-width: none; max-height: none; margin: 0; padding: 0;
+	border: 0; background: var(--bg); color: var(--text);
+}
+dialog.yearview[open] { display: flex; flex-direction: column; }
+dialog.yearview::backdrop { background: rgba(0, 0, 0, .6); }
+.yv-head {
+	display: flex; align-items: center; gap: 6px; flex: none;
+	padding: calc(10px + var(--safe-top)) calc(14px + var(--safe-right)) 6px calc(14px + var(--safe-left));
+}
+.yv-year {
+	height: 38px; border-radius: 9px; border: 1px solid var(--border); background: #0f1318;
+	padding: 0 8px; font-size: 1.25rem; font-weight: 700; font-variant-numeric: tabular-nums;
+}
+.yv-summary { flex: 1; margin-left: 8px; color: var(--muted); font-size: .9rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.yv-body {
+	flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; overflow: hidden;
+	padding: 8px calc(14px + var(--safe-right)) calc(14px + var(--safe-bottom)) calc(14px + var(--safe-left));
+}
+.yv-body.scroll { overflow-y: auto; align-items: flex-start; }
+.yv-months { display: grid; column-gap: calc(var(--u) * 1.0); row-gap: calc(var(--u) * .5); }
+.yv-month { padding: calc(var(--u) * .3); }
+.yv-month.no-images .yv-title { color: var(--muted); }
+.yv-title {
+	margin: 0; height: calc(var(--u) * 1.4); line-height: calc(var(--u) * 1.4); text-align: center;
+	font-size: calc(var(--u) * .62); font-weight: 650; text-transform: capitalize; white-space: nowrap;
+}
+.yv-grid { display: grid; grid-template-columns: repeat(7, var(--u)); grid-template-rows: calc(var(--u) * .9) repeat(6, var(--u)); }
+.yv-wd { display: flex; align-items: center; justify-content: center; font-size: calc(var(--u) * .4); color: var(--muted); }
+.yv-day {
+	display: flex; align-items: center; justify-content: center; width: var(--u); height: var(--u); padding: 0;
+	border: 0; border-radius: calc(var(--u) * .25); background: transparent; color: inherit;
+	font: inherit; font-size: calc(var(--u) * .48); font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1;
+}
+button.yv-day { cursor: pointer; color: var(--text); background: rgba(90, 169, 255, .14); }
+button.yv-day:hover { background: rgba(90, 169, 255, .34); }
+button.yv-day:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.yv-day.off { color: rgba(232, 234, 237, .22); font-weight: 400; }
+.yv-day.today { box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .45); }
+.yv-day.selected { background: var(--accent); color: var(--accent-ink); }
+
 /* Spinner, toasts, help */
 .spinner {
 	position: absolute; left: 50%; top: 50%; z-index: 2; width: 42px; height: 42px; margin: -21px 0 0 -21px;

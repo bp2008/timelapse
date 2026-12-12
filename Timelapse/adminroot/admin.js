@@ -233,6 +233,19 @@ function renderStatus(main) {
 	const server = el('section', { class: 'card' });
 	const camsBox = el('section', { class: 'cams-status' });
 	main.append(server, camsBox);
+	const clearBtn = el('button', { type: 'button', text: 'Clear caches' });
+	const cacheHelp = el('p', { class: 'help', text: 'Timelapse saves each camera\'s list of days with images, so it does not have to walk the whole image archive after a restart, and keeps recently used images and bundle indexes in memory.  New images are picked up automatically.  If you delete, move or edit files in the image archive yourself, clear the caches: the day lists are rebuilt in the background by rescanning every camera\'s folder, which can take a while on slow disks.' });
+	clearBtn.addEventListener('click', async () => {
+		if (!confirm('Clear all caches and rescan the image archive?')) return;
+		clearBtn.disabled = true;
+		try {
+			await api('POST', '/api/clear-caches', {});
+			toast('Caches cleared.  Rescanning the image archive in the background.');
+			refresh();
+		}
+		catch (e) { toast(e.message, true); }
+		finally { clearBtn.disabled = false; }
+	});
 	async function refresh() {
 		let s;
 		try { s = await api('GET', '/api/status'); }
@@ -246,7 +259,7 @@ function renderStatus(main) {
 			(s.imageCache.hits + s.imageCache.misses > 0 ? Math.round(100 * s.imageCache.hits / (s.imageCache.hits + s.imageCache.misses)) + '% hits' : 'no requests yet'));
 		add('Memory', fmtBytes(s.memoryBytes));
 		add('Platform', s.os + ' · ' + s.runtime);
-		server.replaceChildren(el('h2', { text: 'Server' }), kv);
+		server.replaceChildren(el('h2', { text: 'Server' }), kv, el('div', { class: 'actions' }, clearBtn), cacheHelp);
 
 		const cards = [];
 		for (const c of s.cameras) {
@@ -258,6 +271,7 @@ function renderStatus(main) {
 			if (c.restricted) badges.append(el('span', { class: 'badge warn', text: 'IP-restricted' }));
 			if (c.stale) badges.append(el('span', { class: 'badge warn', text: 'Stale' }));
 			if (!c.scanned) badges.append(el('span', { class: 'badge', text: 'Scanning…' }));
+			else if (c.rescanning) badges.append(el('span', { class: 'badge', text: 'Rescanning…' }));
 			const kv2 = el('dl', { class: 'kv small' });
 			const add2 = (k, v, cls) => kv2.append(el('dt', { text: k }), el('dd', { text: v, class: cls }));
 			add2('Newest image', c.latest ? fmtTs(c.latest) + ' (' + fmtAge(c.latestTime) + ')' : 'none');

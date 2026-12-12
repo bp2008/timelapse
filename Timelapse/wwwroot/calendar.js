@@ -7,8 +7,9 @@ const monthStr = (y, m) => y + '-' + pad(m);
 const daysIn = (y, m) => new Date(Date.UTC(y, m, 0)).getUTCDate();
 
 export class Calendar {
-	constructor({ onPick }) {
+	constructor({ onPick, onYearView }) {
 		this.onPick = onPick;
+		this.onYearView = onYearView;
 		this.months = {}; // "yyyy-MM" -> bitmask of days with images
 		this.monthKeys = [];
 		this.view = null; // { y, m }
@@ -95,6 +96,8 @@ export class Calendar {
 		prev.append(icon('prev'));
 		const next = el('button', { type: 'button', class: 'iconbtn', 'aria-label': 'Next month with images', title: 'Next month with images', disabled: !nextKey, onclick: () => this.goMonth(nextKey) });
 		next.append(icon('next'));
+		const year = el('button', { type: 'button', class: 'iconbtn', 'aria-label': 'Whole year (Y)', title: 'Whole year (Y)', onclick: () => { const day = this.selected; this.close(); this.onYearView(day); } });
+		year.append(icon('year'));
 
 		const years = [...new Set(this.monthKeys.map(k => +k.substring(0, 4)))];
 		const yearSel = el('select', { class: 'cal-year', 'aria-label': 'Year' });
@@ -109,7 +112,7 @@ export class Calendar {
 			this.goMonth(pick);
 		});
 
-		const head = el('div', { class: 'cal-head' }, prev, el('span', { class: 'cal-title', text: formatMonth(y, m) }), yearSel, next);
+		const head = el('div', { class: 'cal-head' }, prev, el('span', { class: 'cal-title', text: formatMonth(y, m) }), yearSel, next, year);
 		const grid = el('div', { class: 'cal-grid', role: 'grid' });
 		const wd = new Intl.DateTimeFormat(undefined, { weekday: 'narrow', timeZone: 'UTC' });
 		for (let i = 0; i < 7; i++)

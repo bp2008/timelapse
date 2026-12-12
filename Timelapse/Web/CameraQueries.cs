@@ -119,7 +119,10 @@ namespace Timelapse.Web
 				return r;
 			BundleIndex idx = await a.GetDayIndexAsync(day, ct).ConfigureAwait(false);
 			if (idx == null)
+			{
+				a.ForgetDay(day); // the bundle was removed outside Timelapse
 				return r;
+			}
 			string prefix = day.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
 			List<string> temps = new List<string>();
 			bool anyTemp = false;

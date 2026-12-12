@@ -3,7 +3,7 @@
 A small, self-contained web server that archives photos uploaded by IP cameras (typically over FTP) and presents them as a fast, browsable, auto-playing timelapse.
 
 - **Overview page** with the newest image from every listed camera, refreshed automatically.
-- **Camera viewer** with a 24-hour timeline, a calendar that only offers days with images, auto-play at up to 60 frames per second that crosses day boundaries without stalling, and a live mode that follows new uploads.
+- **Camera viewer** with a 24-hour timeline, month and whole-year calendars that only offer days with images, auto-play at up to 60 frames per second that crosses day boundaries without stalling, and a live mode that follows new uploads.
 - **Zoom and pan** with the mouse wheel, by dragging, by pinching, or by double-tapping. Swipe to step between frames on touch screens. Full keyboard control (press `?` in the viewer).
 - **Per-camera IP allow-lists** for sensitive cameras. Other visitors get a 404, exactly as if the camera did not exist.
 - **Built-in FTP upload server** (optional): each account uploads for one camera, and every image is checked and archived the moment its upload finishes. FTPS (AUTH TLS), passive mode only, automatic blocking of addresses that keep failing to log in, and daily logs. Uploads placed in folders by any other FTP server still work.
@@ -113,6 +113,8 @@ Timelapse deliberately sends no HSTS header and does not compress responses. Lea
 ## Performance on hard drives
 
 Each camera-day is a single bundle file (`{camera}/{yyyy}/{MM}/{dd}.bdl`), so a day of images can be read sequentially instead of seeking to thousands of small files. When playback starts, the server reads ahead through the day in large sequential chunks, staying ahead of the playback position. While auto-play approaches midnight, the browser asks the server to start reading the next day. Bundle indexes and recently used images are kept in memory, and images are served with long-lived immutable caching, so revisiting a day costs nothing.
+
+Each camera's list of days with images is saved in `cache/days/` in the data directory, so a restart doesn't walk the whole archive. Background rescans every 10 minutes only list the recent months, and uploaded images are added as they arrive. If you delete, move or edit files in the image archive yourself, click **Clear caches** on the admin console's **Status** tab: the memory caches are emptied and every camera's folder is rescanned in the background. A day whose bundle has disappeared is also dropped from the list the first time it is requested.
 
 ## Building from source
 

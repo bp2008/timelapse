@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -31,21 +32,51 @@ namespace Timelapse.Storage
 		{
 			return archives.GetOrAdd(cam.Id, id =>
 			{
-				CameraArchive a = new CameraArchive(id, cam.ArchiveDir, Store);
-				_ = ScanSafeAsync(a);
+				CameraArchive a = new CameraArchive(id, cam.ArchiveDir, Store, DayCacheFile(id));
+				_ = RunSafeAsync(a, a.InitializeAsync);
 				return a;
 			});
 		}
 
-		/// <summary>Creates archives for new cameras and forgets removed ones.</summary>
+		/// <summary>Path of a camera's day-list cache file, or null when no data folder is set (unit tests).</summary>
+		private static string DayCacheFile(string cameraId)
+		{
+			return AppPaths.DataDir == null ? null : AppPaths.DayCacheDir + cameraId + ".txt";
+		}
+
+		/// <summary>Creates archives for new cameras, forgets removed ones, and replaces any whose folder changed.</summary>
 		public void Sync(RuntimeConfig rc)
 		{
-			HashSet<string> ids = new HashSet<string>(rc.Cameras.Select(c => c.Id), StringComparer.OrdinalIgnoreCase);
-			foreach (string id in archives.Keys.ToList())
-				if (!ids.Contains(id))
-					archives.TryRemove(id, out _);
+			Dictionary<string, CameraRuntime> cams = rc.Cameras.ToDictionary(c => c.Id, StringComparer.OrdinalIgnoreCase);
+			foreach (KeyValuePair<string, CameraArchive> kv in archives.ToList())
+				if (!cams.TryGetValue(kv.Key, out CameraRuntime c) || c.ArchiveDir != kv.Value.Dir)
+					archives.TryRemove(kv);
 			foreach (CameraRuntime c in rc.Cameras)
 				Get(c);
+		}
+
+		/// <summary>
+		/// Clears all caches: image data and bundle indexes in memory, and the saved day lists.  Each camera's folder is then
+		/// walked again in the background (the current day lists stay in use until each rescan finishes).  Use after files in
+		/// the image archive were changed outside Timelapse.
+		/// </summary>
+		public void ClearCaches()
+		{
+			Store.ClearCaches();
+			foreach (CameraArchive a in archives.Values.ToList())
+				_ = RunSafeAsync(a, a.RebuildAsync);
+			// Cache files of cameras that no longer exist.
+			try
+			{
+				if (AppPaths.DataDir != null && Directory.Exists(AppPaths.DayCacheDir))
+					foreach (string f in Directory.GetFiles(AppPaths.DayCacheDir, "*.txt"))
+						if (!archives.ContainsKey(Path.GetFileNameWithoutExtension(f)))
+							File.Delete(f);
+			}
+			catch (Exception ex)
+			{
+				Logger.Debug(ex, "Deleting day caches of removed cameras");
+			}
 		}
 
 		/// <summary>Starts the periodic rescan loop.</summary>
@@ -67,7 +98,7 @@ namespace Timelapse.Storage
 					{
 						if (cts.IsCancellationRequested)
 							return;
-						await ScanSafeAsync(a).ConfigureAwait(false);
+						await RunSafeAsync(a, ct => a.ScanAsync(false, ct)).ConfigureAwait(false);
 					}
 				}
 			});
@@ -80,11 +111,11 @@ namespace Timelapse.Storage
 			Store.Stop();
 		}
 
-		private async Task ScanSafeAsync(CameraArchive a)
+		private async Task RunSafeAsync(CameraArchive a, Func<CancellationToken, Task> scan)
 		{
 			try
 			{
-				await a.ScanAsync(cts.Token).ConfigureAwait(false);
+				await scan(cts.Token).ConfigureAwait(false);
 			}
 			catch (OperationCanceledException) { }
 			catch (Exception ex)

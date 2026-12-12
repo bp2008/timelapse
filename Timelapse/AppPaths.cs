@@ -28,6 +28,10 @@ namespace Timelapse
 		public static string SelfSignedCertificateFile => TlsDir + "self-signed.pfx";
 		/// <summary>Path of the file containing the generated initial admin password (deleted once the password is changed).</summary>
 		public static string InitialAdminPasswordFile => DataDir + "initial-admin-password.txt";
+		/// <summary>Directory for caches that can be deleted at any time (they are rebuilt from the image archive).</summary>
+		public static string CacheDir => DataDir + "cache/";
+		/// <summary>Directory holding each camera's cached list of days with images.</summary>
+		public static string DayCacheDir => CacheDir + "days/";
 		/// <summary>Default image archive location when none is configured.</summary>
 		public static string DefaultImageArchiveDir => DataDir + "ImageArchive/";
 		/// <summary>Default image dump (upload) root when none is configured.</summary>

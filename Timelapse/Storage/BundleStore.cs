@@ -80,6 +80,13 @@ namespace Timelapse.Storage
 		/// <summary>Image cache statistics.</summary>
 		public (long bytes, long capacity, int count, long hits, long misses) ImageCacheStats => (images.TotalWeight, images.Capacity, images.Count, images.Hits, images.Misses);
 
+		/// <summary>Empties the image and index caches (the next request for anything reads the disk again).</summary>
+		public void ClearCaches()
+		{
+			images.Clear();
+			indexes.Clear();
+		}
+
 		/// <summary>Changes the image cache budget.</summary>
 		public void SetImageCacheBytes(long bytes) => images.Capacity = bytes;
 
