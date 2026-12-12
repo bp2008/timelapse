@@ -102,6 +102,8 @@ Everything is in `settings.json` in the data directory. The **Site**, **Cameras*
 | `Storage.ImageDumpRoot` | `<data>/ImageDump` | Upload folders (for uploads written by other programs) must be inside this. |
 | `Storage.ImageCacheMegabytes` | `512` | Memory for cached images and read-ahead. |
 
+**Ports below 1024 on Linux** (for example 80 and 443): after changing the ports in `settings.json`, run `sudo /opt/timelapse/Timelapse install` again (or the install script). The service runs as an unprivileged user, and the installer then grants it the one permission it needs to listen on such ports (`CAP_NET_BIND_SERVICE`) and nothing else. The same applies if you move the FTP port below 1024 in the admin console. If the permission is missing, the log says so.
+
 The data directory is `/var/lib/timelapse` on Linux and `%ProgramData%\Timelapse` on Windows. Set the `TIMELAPSE_DATA_DIR` environment variable to use a different one.
 
 ### Behind WebProxy, Cloudflare Tunnel or another reverse proxy

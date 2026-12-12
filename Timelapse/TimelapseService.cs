@@ -91,10 +91,26 @@ namespace Timelapse
 
 			foreach (string line in DescribeEndpoints(rc))
 				Logger.Info(line);
+			WarnIfLowPortsUnavailable(rc);
+		}
+
+		private string lastLowPortWarning;
+
+		/// <summary>Explains the fix when a port below 1024 is configured but this process may not listen on it (Linux).</summary>
+		private void WarnIfLowPortsUnavailable(RuntimeConfig rc)
+		{
+			List<string> low = PrivilegedPorts.Find(rc.Settings);
+			string warning = low.Count == 0 || PrivilegedPorts.CanBind(rc.Settings) ? null
+				: "Timelapse is not allowed to listen on ports below 1024, so " + string.Join(", ", low) + " will not work.  "
+				+ "Run \"sudo /opt/timelapse/Timelapse install\" (or the install script) again: it gives the service permission when the settings use such ports.";
+			if (warning != null && warning != lastLowPortWarning)
+				Logger.Info(warning);
+			lastLowPortWarning = warning;
 		}
 
 		private void OnSettingsChanged(RuntimeConfig rc)
 		{
+			WarnIfLowPortsUnavailable(rc);
 			archives?.Sync(rc);
 			ingestor?.Wake();
 			ftpServer?.ApplySettings(rc);

@@ -230,4 +230,73 @@ namespace Timelapse.Tests
 			return s;
 		}
 	}
+
+	public class PrivilegedPortTests
+	{
+		[Fact]
+		public void DefaultsNeedNoPermission()
+		{
+			Settings s = new Settings();
+			Assert.Empty(PrivilegedPorts.Find(s));
+			Assert.True(PrivilegedPorts.CanBind(s));
+		}
+
+		[Fact]
+		public void FindsPublicPortsBelow1024()
+		{
+			Settings s = new Settings();
+			s.Server.HttpPort = 80;
+			s.Server.HttpsPort = 443;
+			Assert.Equal(new[] { "the public HTTP port (80)", "the public HTTPS port (443)" }, PrivilegedPorts.Find(s));
+		}
+
+		[Fact]
+		public void DisabledListenersDoNotCount()
+		{
+			Settings s = new Settings();
+			s.Server.HttpPort = -1;
+			s.Ftp.Enabled = false;
+			s.Ftp.Port = 21;
+			Assert.Empty(PrivilegedPorts.Find(s));
+		}
+
+		[Fact]
+		public void FtpPortsCountWhenEnabled()
+		{
+			Settings s = new Settings();
+			s.Ftp.Enabled = true;
+			s.Ftp.Port = 21;
+			s.Ftp.PassivePortFirst = 1000;
+			s.Ftp.PassivePortLast = 1010;
+			Assert.Equal(new[] { "the FTP port (21)", "the FTP passive ports (1000-1010)" }, PrivilegedPorts.Find(s));
+		}
+	}
+
+	public class InstallerUnitFileTests
+	{
+		private static string Unit(params string[] lowPorts) => LinuxInstaller.BuildUnitFile("/opt/timelapse/Timelapse", "/var/lib/timelapse", "/usr/lib/dotnet", new[] { "/mnt/archive" }, lowPorts);
+
+		[Fact]
+		public void NoCapabilitiesByDefault()
+		{
+			string u = Unit();
+			Assert.Contains("\nCapabilityBoundingSet=\n", u);
+			Assert.Contains("\nAmbientCapabilities=\n", u);
+			Assert.DoesNotContain("CAP_", u);
+			Assert.Contains("NoNewPrivileges=yes\n", u);
+		}
+
+		[Fact]
+		public void OnlyBindCapabilityForLowPorts()
+		{
+			string u = Unit("the public HTTP port (80)", "the public HTTPS port (443)");
+			Assert.Contains("\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE\n", u);
+			Assert.Contains("\nAmbientCapabilities=CAP_NET_BIND_SERVICE\n", u);
+			Assert.Contains("# Listening on the public HTTP port (80), the public HTTPS port (443)\n", u);
+			Assert.Single(System.Text.RegularExpressions.Regex.Matches(u, "^CapabilityBoundingSet=", System.Text.RegularExpressions.RegexOptions.Multiline));
+			Assert.DoesNotContain("CAP_SYS", u);
+			Assert.Contains("NoNewPrivileges=yes\n", u);
+			Assert.Contains("ReadWritePaths=-\"/mnt/archive\"\n", u);
+		}
+	}
 }
