@@ -7,6 +7,7 @@
 //   segments  { job, index, data: Blob, sizes, keys, frames, desc }  encoded video; each starts with a key frame
 //   images    { camera, ts, data: Blob, size }  downloaded camera images kept for later exports (optional; see export.js)
 //   meta      { key: 'images', bytes, count }  totals of the images store, updated with it
+//   history   { id, deleted, ...settings }  the settings of deleted exports, so they can be used again (no video)
 
 const DB_NAME = 'timelapse-export';
 let dbPromise = null;
@@ -26,7 +27,7 @@ function done(tx) {
 export function openDb() {
 	if (!dbPromise) {
 		dbPromise = new Promise((resolve, reject) => {
-			const r = indexedDB.open(DB_NAME, 2);
+			const r = indexedDB.open(DB_NAME, 3);
 			r.onupgradeneeded = e => {
 				const db = r.result;
 				if (e.oldVersion < 1) {
@@ -38,6 +39,7 @@ export function openDb() {
 					db.createObjectStore('images', { keyPath: ['camera', 'ts'] });
 					db.createObjectStore('meta', { keyPath: 'key' });
 				}
+				if (e.oldVersion < 3) db.createObjectStore('history', { keyPath: 'id' });
 			};
 			r.onsuccess = () => {
 				const db = r.result;
@@ -130,22 +132,84 @@ export async function deleteSegmentsFrom(id, from) {
 	await done(tx);
 }
 
-/** Deletes a job and everything stored for it. */
-export async function deleteJob(id) {
-	const db = await openDb();
-	const tx = db.transaction(['jobs', 'frames', 'segments'], 'readwrite');
-	tx.objectStore('jobs').delete(id);
-	tx.objectStore('frames').delete(id);
-	tx.objectStore('segments').delete(IDBKeyRange.bound([id, 0], [id, Infinity]));
+// ------------------------------------------------------------------ history of deleted exports
+
+const HISTORY_MAX = 50;
+// What a history record keeps of a job: its settings and a little about how far it got, but no video.
+const HISTORY_FIELDS = ['camera', 'cameraName', 'from', 'to', 'first', 'last', 'step', 'at', 'codec', 'width', 'height', 'fps',
+	'rateMode', 'bitrate', 'qp', 'total', 'done', 'bytes', 'status', 'created', 'fileName'];
+const SETTINGS_FIELDS = ['camera', 'from', 'to', 'step', 'at', 'codec', 'width', 'height', 'fps', 'rateMode', 'bitrate', 'qp'];
+const settingsKey = r => SETTINGS_FIELDS.map(f => r[f] ?? '').join('|');
+
+/**
+ * Adds history records for jobs about to be deleted, in a transaction that includes the history store.  An older record
+ * with the same settings is replaced, and only the newest HISTORY_MAX records are kept.
+ */
+function addHistory(tx, jobs) {
+	if (!jobs.length) return;
+	const history = tx.objectStore('history');
+	const all = history.getAll();
+	all.onsuccess = () => {
+		// Later than every record so far, so the order (and which records are dropped) is exact even within a millisecond.
+		const now = all.result.reduce((t, r) => Math.max(t, r.deleted + 1), Date.now());
+		const added = jobs.map((job, i) => {
+			const r = { id: job.id, deleted: now + i };
+			for (const f of HISTORY_FIELDS) r[f] = job[f] ?? null;
+			return r;
+		});
+		const keys = new Set(added.map(settingsKey));
+		const kept = all.result.filter(r => !keys.has(settingsKey(r)));
+		for (const r of all.result) if (keys.has(settingsKey(r))) history.delete(r.id);
+		for (const r of added) history.put(r);
+		kept.sort((a, b) => b.deleted - a.deleted);
+		for (const r of kept.slice(Math.max(0, HISTORY_MAX - added.length))) history.delete(r.id);
+	};
+}
+
+/** Deleted exports' settings, most recently deleted first. */
+export async function listHistory() {
+	const { s } = await store('history', 'readonly');
+	const all = await req(s.getAll());
+	return all.sort((a, b) => b.deleted - a.deleted);
+}
+
+export async function forgetHistory(id) {
+	const { tx, s } = await store('history', 'readwrite');
+	s.delete(id);
 	await done(tx);
 }
 
-/** Deletes every job and every kept image. */
+export async function clearHistory() {
+	const { tx, s } = await store('history', 'readwrite');
+	s.clear();
+	await done(tx);
+}
+
+/** Deletes a job and everything stored for it, keeping its settings in the history. */
+export async function deleteJob(id) {
+	const db = await openDb();
+	const tx = db.transaction(['jobs', 'frames', 'segments', 'history'], 'readwrite');
+	const jobs = tx.objectStore('jobs');
+	const j = jobs.get(id);
+	j.onsuccess = () => {
+		if (j.result) addHistory(tx, [j.result]);
+		jobs.delete(id);
+		tx.objectStore('frames').delete(id);
+		tx.objectStore('segments').delete(IDBKeyRange.bound([id, 0], [id, Infinity]));
+	};
+	await done(tx);
+}
+
+/** Deletes every job and every kept image, keeping the jobs' settings in the history. */
 export async function clearAll() {
 	const db = await openDb();
 	const names = ['jobs', 'frames', 'segments', 'images', 'meta'];
-	const tx = db.transaction(names, 'readwrite');
-	for (const n of names) tx.objectStore(n).clear();
+	const tx = db.transaction([...names, 'history'], 'readwrite');
+	const all = tx.objectStore('jobs').getAll();
+	all.onsuccess = () => {
+		addHistory(tx, all.result.sort((a, b) => a.created - b.created));
+		for (const n of names) tx.objectStore(n).clear();
+	};
 	await done(tx);
 }
 

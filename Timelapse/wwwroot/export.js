@@ -50,6 +50,12 @@ function tsMs(ts) {
 	return Date.UTC(+ts.substr(0, 4), +ts.substr(4, 2) - 1, +ts.substr(6, 2), +ts.substr(8, 2), +ts.substr(10, 2), +ts.substr(12, 2));
 }
 
+/** A 14-digit local timestamp of a time in milliseconds since 1970 (for formatting with the timestamp formatters). */
+function tsOfMs(ms) {
+	const d = new Date(ms);
+	return d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate()) + pad(d.getHours()) + pad(d.getMinutes()) + pad(d.getSeconds());
+}
+
 /** How far through the chosen range (0 to 1) a frame list being counted has got. */
 function countedFraction(plan, p) {
 	if (!plan.through) return 0;
@@ -470,6 +476,7 @@ export class ExportPanel {
 		this.v = viewer;
 		this.plan = null;      // { key, frames, bytes, through, complete } from the server's frame list
 		this.planAbort = null;
+		this.queued = null;    // the plan key of an export to start as soon as its images are counted
 		this.rows = new Map();
 		this.atEdited = false;
 		this.bitrateEdited = false;
@@ -521,7 +528,7 @@ export class ExportPanel {
 		this.qpField = field('Quality (0–51)', this.qpIn);
 		this.modeHelp = el('p', { class: 'ex-help' });
 		this.estimate = el('div', { class: 'ex-estimate', role: 'status' });
-		this.startBtn = el('button', { type: 'button', class: 'ex-btn primary', text: 'Start export', onclick: () => this.start() });
+		this.startBtn = el('button', { type: 'button', class: 'ex-btn primary', text: 'Start export', onclick: () => this.queued ? this.cancelQueued() : this.start() });
 
 		const startTs = this.v.currentTs();
 		if (startTs) this.fromIn.value = tsToInput(startTs);
@@ -548,6 +555,14 @@ export class ExportPanel {
 		this.clearBtn = el('button', { type: 'button', class: 'ex-btn danger', text: 'Delete all saved exports', onclick: () => this.clearAll() });
 		const jobs = el('section', { class: 'ex-section' }, el('h3', { text: 'Saved exports' }), this.storageText, keep, this.list,
 			el('div', { class: 'ex-buttons' }, this.clearImagesBtn, this.clearBtn));
+		this.historyList = el('ul', { class: 'ex-list' });
+		this.historySummary = el('summary');
+		this.history = el('details', { class: 'ex-history' }, this.historySummary,
+			el('p', { class: 'ex-help', text: 'The settings of deleted exports (not their video), to use them again.' }),
+			this.historyList,
+			el('div', { class: 'ex-buttons' }, el('button', { type: 'button', class: 'ex-btn small', text: 'Forget all', onclick: () => this.clearHistory() })));
+		this.history.hidden = true;
+		jobs.append(this.history);
 		this.body.append(form, jobs);
 
 		const onRange = () => {
@@ -654,6 +669,7 @@ export class ExportPanel {
 		const p = this.params();
 		this.planAbort?.abort();
 		this.plan = null;
+		if (this.queued !== p.key) this.queued = null; // a different range: the queued export is cancelled
 		if (!p.from || !p.to || p.to < p.from || (p.step === 'day' && !p.at)) { this.showEstimate(); return; }
 		const abort = this.planAbort = new AbortController();
 		// through: where the next page starts; the images before it are counted.
@@ -673,12 +689,16 @@ export class ExportPanel {
 				if (!abort.signal.aborted) this.showEstimate();
 			}
 			plan.complete = !abort.signal.aborted;
-			if (plan.complete) this.updateKept();
+			if (plan.complete) {
+				this.updateKept();
+				if (this.queued === plan.key) { this.queued = null; this.start(); }
+			}
 		}
 		catch (e) {
 			if (abort.signal.aborted) return;
 			plan.error = e.status === 404 ? 'Video export is not available for this camera from your network.' : 'The list of images could not be loaded: ' + e.message;
 			console.error(plan.error, e);
+			if (this.queued === plan.key) { this.queued = null; toast('The queued export was cancelled: ' + plan.error, true); }
 		}
 		if (!abort.signal.aborted) this.showEstimate();
 	}
@@ -740,15 +760,28 @@ export class ExportPanel {
 			if (progress != null) bar.value = progress;
 			nodes.splice(1, 0, bar);
 		}
+		// While the images are counted, Start export queues the export: it starts when the count is done.
+		const queued = counting && this.queued === p.key;
+		if (queued) nodes.push(el('p', { class: 'ex-queued', text: 'The export starts as soon as the images are counted.' }));
 		this.estimate.replaceChildren(...nodes);
-		this.startBtn.disabled = !ok || !!manager.runner;
-		this.startBtn.title = manager.runner ? 'Another export is running' : '';
+		this.startBtn.textContent = queued ? 'Cancel queued export' : 'Start export';
+		this.startBtn.disabled = !queued && (!(ok || counting) || !!manager.runner);
+		this.startBtn.title = manager.runner && !queued ? 'Another export is running' : counting && !queued ? 'Starts the export when the images are counted' : '';
+	}
+
+	cancelQueued() {
+		this.queued = null;
+		this.showEstimate();
 	}
 
 	async start() {
 		const p = this.params();
 		const plan = this.plan;
-		if (p.error || !plan || plan.key !== p.key || !plan.complete || !plan.frames.length) return;
+		if (p.error) { this.showEstimate(); return; }
+		if (!plan || plan.key !== p.key || plan.error) return;
+		if (!plan.complete) { this.queued = p.key; this.showEstimate(); return; }
+		if (!plan.frames.length) { this.showEstimate(); return; }
+		if (manager.runner) { toast('The export could not be started: another export is running.', true); this.showEstimate(); return; }
 		this.startBtn.disabled = true;
 		try {
 			const quality = p.mode === 'quality';
@@ -787,9 +820,9 @@ export class ExportPanel {
 
 	async refreshJobs() {
 		if (!this.list) return;
-		let jobs, est, elsewhere, images;
+		let jobs, est, elsewhere, images, history;
 		try {
-			[jobs, est, elsewhere, images] = await Promise.all([store.listJobs(), store.estimate(), runningElsewhere(), store.imageTotals()]);
+			[jobs, est, elsewhere, images, history] = await Promise.all([store.listJobs(), store.estimate(), runningElsewhere(), store.imageTotals(), store.listHistory()]);
 		}
 		catch (e) {
 			this.storageText.textContent = 'Saved exports could not be read: ' + errorText(e);
@@ -809,7 +842,36 @@ export class ExportPanel {
 		this.clearBtn.textContent = images.count ? 'Delete all saved exports and images' : 'Delete all saved exports';
 		this.rows.clear();
 		this.list.replaceChildren(...jobs.map(j => this.renderJob(j, elsewhere)));
+		this.history.hidden = !history.length;
+		this.historySummary.textContent = 'Deleted exports (' + history.length + ')';
+		this.historyList.replaceChildren(...history.map(h => this.renderHistory(h)));
 		this.showEstimate();
+	}
+
+	/** A "Use settings" button for a saved or deleted export (only for exports of this camera). */
+	useSettingsButton(job) {
+		const b = el('button', { type: 'button', class: 'ex-btn small', text: 'Use settings', onclick: () => this.useSettings(job) });
+		if (job.camera !== this.v.cameraId || !this.fromIn) {
+			b.disabled = true;
+			b.title = 'Open ' + (job.cameraName || job.camera) + ' to use these settings';
+		}
+		else b.title = 'Fill in the form above with this export’s settings, to change them and export again';
+		return b;
+	}
+
+	/** One line describing an export's images and video settings. */
+	detailsText(job) {
+		return nf.format(job.total) + ' images (' + (STEP_NAMES[job.step] || job.step).toLowerCase() + ') · ' + (job.codec === 'hevc' ? 'H.265' : 'H.264') + ' ' + job.width + ' × ' + job.height
+			+ ' · ' + job.fps + ' fps · ' + (job.rateMode === 'quality' ? 'quality ' + job.qp : (job.bitrate / 1e6) + ' Mbit/s');
+	}
+
+	renderHistory(h) {
+		const title = el('p', { class: 'ex-job-title' }, el('strong', { text: h.cameraName || h.camera }), ' ', formatDateTime(h.first || h.from) + ' – ' + formatDateTime(h.last || h.to));
+		const how = h.status === 'done' ? 'finished' : 'unfinished' + (h.total ? ', ' + Math.floor((h.done || 0) * 100 / h.total) + '%' : '');
+		const details = el('p', { class: 'ex-help', text: this.detailsText(h) });
+		const when = el('p', { class: 'ex-help', text: 'Deleted ' + formatDateTime(tsOfMs(h.deleted)) + ' (' + how + ').' });
+		const forget = el('button', { type: 'button', class: 'ex-btn small', text: 'Forget', title: 'Remove these settings from the list', onclick: () => this.forgetHistory(h.id) });
+		return el('li', { class: 'ex-job ex-deleted' }, title, details, when, el('div', { class: 'ex-buttons' }, this.useSettingsButton(h), forget));
 	}
 
 	renderJob(job, elsewhere) {
@@ -825,13 +887,7 @@ export class ExportPanel {
 		if (state === 'running') buttons.append(btn('Pause', () => manager.runner?.pause()));
 		if (state === 'paused' || state === 'interrupted' || state === 'error') buttons.append(btn('Resume', () => this.resume(job.id), 'primary'));
 		if (state === 'done') buttons.append(btn('Download', () => downloadJob(job).catch(e => toast(errorText(e), true)), 'primary'));
-		const reuse = btn('Use settings', () => this.useSettings(job));
-		if (job.camera !== this.v.cameraId || !this.fromIn) {
-			reuse.disabled = true;
-			reuse.title = 'Open ' + (job.cameraName || job.camera) + ' to use these settings';
-		}
-		else reuse.title = 'Fill in the form above with this export’s settings, to change them and export again';
-		buttons.append(reuse);
+		buttons.append(this.useSettingsButton(job));
 		if (state !== 'elsewhere') buttons.append(btn('Delete', () => this.deleteJob(job.id), 'danger'));
 		status.textContent = {
 			running: 'Starting…',
@@ -843,7 +899,7 @@ export class ExportPanel {
 		}[state] || state;
 		bar.hidden = state === 'done';
 		const title = el('p', { class: 'ex-job-title' }, el('strong', { text: job.cameraName || job.camera }), ' ', formatDateTime(job.first) + ' – ' + formatDateTime(job.last));
-		const details = el('p', { class: 'ex-help', text: nf.format(job.total) + ' images (' + STEP_NAMES[job.step].toLowerCase() + ') · ' + (job.codec === 'hevc' ? 'H.265' : 'H.264') + ' ' + job.width + ' × ' + job.height + ' · ' + job.fps + ' fps · ' + (job.rateMode === 'quality' ? 'quality ' + job.qp : (job.bitrate / 1e6) + ' Mbit/s') + (job.missing ? ' · ' + job.missing + ' missing images repeated the previous one' : '') });
+		const details = el('p', { class: 'ex-help', text: this.detailsText(job) + (job.missing ? ' · ' + job.missing + ' missing images repeated the previous one' : '') });
 		const li = el('li', { class: 'ex-job state-' + state }, title, details, bar, status, buttons);
 		this.rows.set(job.id, { bar, status });
 		if (mine) this.updateRunningRow();
@@ -899,13 +955,26 @@ export class ExportPanel {
 	}
 
 	async deleteJob(id) {
-		if (!confirm('Delete this export and its saved video?  This cannot be undone.')) return;
+		if (!confirm('Delete this export and its saved video?  This cannot be undone, but its settings stay under “Deleted exports”, to use again.')) return;
 		const r = manager.runner;
 		if (r && r.job.id === id) {
 			r.pause();
 			while (manager.runner === r) await sleep(50);
 		}
 		try { await store.deleteJob(id); }
+		catch (e) { toast(errorText(e), true); }
+		this.refreshJobs();
+	}
+
+	async forgetHistory(id) {
+		try { await store.forgetHistory(id); }
+		catch (e) { toast(errorText(e), true); }
+		this.refreshJobs();
+	}
+
+	async clearHistory() {
+		if (!confirm('Forget the settings of all deleted exports?')) return;
+		try { await store.clearHistory(); }
 		catch (e) { toast(errorText(e), true); }
 		this.refreshJobs();
 	}
@@ -918,7 +987,7 @@ export class ExportPanel {
 	}
 
 	async clearAll() {
-		if (!confirm('Stop and delete all saved exports, including unfinished ones' + (this.hasImages ? ', and the kept images' : '') + '?  This cannot be undone.')) return;
+		if (!confirm('Stop and delete all saved exports, including unfinished ones' + (this.hasImages ? ', and the kept images' : '') + '?  This cannot be undone, but their settings stay under “Deleted exports”.')) return;
 		const r = manager.runner;
 		if (r) {
 			r.pause();
