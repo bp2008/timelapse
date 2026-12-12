@@ -106,7 +106,7 @@ The data directory is `/var/lib/timelapse` on Linux and `%ProgramData%\Timelapse
 
 ### Behind WebProxy, Cloudflare Tunnel or another reverse proxy
 
-Add the proxy's address (often `127.0.0.1`) to **Trusted proxy addresses** on the admin console's **Site** tab. Without this, every visitor appears to come from the proxy, and IP-restricted cameras will not work as intended. With Cloudflare in front, also enable **Use the CF-Connecting-IP header**. Do not expose the admin port through the proxy.
+Add the proxy's address (often `127.0.0.1`) to **Trusted proxy addresses** on the admin console's **Site** tab. Without this, every visitor appears to come from the proxy, and IP-restricted cameras will not work as intended. With Cloudflare in front, also enable **Use the CF-Connecting-IP header**. To check the setup, open `/testip` on the public site through the proxy: it shows the address Timelapse sees for you, which should be your own, not the proxy's. Do not expose the admin port through the proxy.
 
 Timelapse deliberately sends no HSTS header and does not compress responses. Leave both to the proxy or to Cloudflare.
 

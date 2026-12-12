@@ -336,7 +336,7 @@ namespace Timelapse.Config
 		/// <summary>Camera IDs that would collide with the site's own URL paths.</summary>
 		public static readonly HashSet<string> ReservedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
 		{
-			"api", "img", "assets", "admin", "all", "camera", "static", "index", "default", "favicon", "robots"
+			"api", "img", "assets", "admin", "all", "camera", "static", "index", "default", "favicon", "robots", "testip"
 		};
 
 		/// <summary>Returns a list of human-readable problems with the settings (empty if valid).</summary>

@@ -145,8 +145,15 @@ namespace Timelapse.Web
 						return;
 					}
 					break;
+				case "testip":
+					if (seg.Length == 1)
+					{
+						TestIp(p, client);
+						return;
+					}
+					break;
 				case "robots.txt":
-					WebCommon.Text(p, "200 OK", "User-agent: *\nDisallow: /api/\nDisallow: /img/\n");
+					WebCommon.Text(p, "200 OK", "User-agent: *\nDisallow: /api/\nDisallow: /img/\nDisallow: /testip\n");
 					p.Response.Headers["Cache-Control"] = "public, max-age=86400";
 					return;
 				case "manifest.webmanifest":
@@ -198,6 +205,23 @@ namespace Timelapse.Web
 				return;
 			}
 			NotFound(p);
+		}
+
+		/// <summary>
+		/// Shows the client's address as Timelapse sees it: after X-Forwarded-For / CF-Connecting-IP from trusted proxies, the
+		/// address that IP-restricted cameras are checked against.  Useful for checking a reverse proxy setup.
+		/// </summary>
+		private static void TestIp(HttpProcessor p, IPAddress client)
+		{
+			string ip = WebCommon.Html(IpRange.Normalize(client).ToString());
+			string html = "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+				+ "<meta name=\"robots\" content=\"noindex\"><title>Your IP address</title></head><body>"
+				+ "<h1>Your IP address</h1><p><code>" + ip + "</code></p>"
+				+ "<p>This is the address Timelapse sees for you, after forwarding headers from trusted proxies. Cameras restricted to certain addresses are checked against it.</p>"
+				+ "<p><a href=\"/\">Home</a></p></body></html>";
+			p.Response.FullResponseUTF8(html, "text/html; charset=utf-8");
+			// Different for every visitor: never cache it anywhere.
+			p.Response.Headers["Cache-Control"] = "no-store";
 		}
 
 		private static void NotFound(HttpProcessor p)
