@@ -1,4 +1,4 @@
-# Video export
+# Video export design
 
 Visitors whose address is on the **Video export** allow list (admin console, Site tab) get an **Export video** button in the camera viewer (key `E`). The list is empty by default, so no one can export until the admin adds addresses or ranges. Everyone is `0.0.0.0/0` and `::/0`.
 
@@ -24,7 +24,7 @@ The visitor's browser downloads every image in the chosen range and encodes the 
   - **Target bit rate:** the default scales with size and frame rate, and can be changed. The file size is known in advance.
   - **Constant quality:** a quantizer from 0 to 51 (default 26) given with every frame, the nearest thing WebCodecs has to x264's CRF. Lower is better quality and a bigger file: 6 lower makes the file about twice as big. The file size isn't known in advance. It is offered only where the encoder supports it: hardware encoders usually do, Chrome's software H.264 encoder doesn't.
 
-Before starting, the panel shows the number of images, the video's length, the estimated file size (for a target bit rate) and how much image data will be downloaded, less the images already kept in the browser. While encoding, it also shows the projected file size.
+Before starting, the panel shows the number of images, the video's length, the estimated file size (for a target bit rate) and how much image data will be downloaded, less the images already kept in the browser. Pressing Start export while the images are still being counted queues the export: it starts when the count completes. The button becomes "Cancel queued export" meanwhile, and changing the range also cancels it. While encoding, it also shows the projected file size.
 
 ## How it works
 
@@ -66,6 +66,7 @@ The panel lists every saved export of every camera:
 - its range, images, format and status (running, paused, interrupted, running in another tab, failed, done);
 - **Resume**, **Pause**, **Download** and **Delete** buttons;
 - **Use settings**, which fills in the new-export form with that export's settings (range, images, format, size, frame rate, rate control), to change them and export again. It works for exports of the camera being viewed;
+- **Deleted exports:** deleting an export (or all of them) keeps a small record of its settings, without the video, in IndexedDB (`history`). A collapsed list shows these records with **Use settings** and **Forget**, plus **Forget all**. The 50 most recently deleted are kept, and deleting an export whose settings are already listed replaces the older record;
 - the storage the exports and kept images use, with the site's total browser storage use and quota;
 - **Delete kept images**;
 - **Delete all saved exports** (and kept images), which stops a running export and asks for confirmation first.
