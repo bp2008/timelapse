@@ -30,10 +30,12 @@ Timelapse is meant to sit on the public internet, so it keeps its attack surface
 On Ubuntu 22.04+, RHEL 8+, Fedora or Amazon Linux 2023 with systemd:
 
 ```bash
-wget https://raw.githubusercontent.com/bp2008/timelapse/master/Timelapse/timelapse_install.sh
+wget -O timelapse_install.sh https://raw.githubusercontent.com/bp2008/timelapse/master/Timelapse/timelapse_install.sh
 chmod u+x timelapse_install.sh
 ./timelapse_install.sh
 ```
+
+Run the same commands again to upgrade to the latest release. `-O` replaces a previously downloaded script instead of saving the new one as `timelapse_install.sh.1`.
 
 The script does the following:
 
