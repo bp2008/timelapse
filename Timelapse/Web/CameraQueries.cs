@@ -122,8 +122,12 @@ namespace Timelapse.Web
 			public string Next;
 		}
 
-		/// <summary>A page holds at least one day, then stops before the day that would exceed either limit.</summary>
-		public const int ExportPageFrames = 20000, ExportPageDays = 400;
+		/// <summary>
+		/// A page holds at least one day, then stops before the day that would exceed either limit, or once reading has taken
+		/// <see cref="ExportPageMilliseconds"/> (day indexes not yet in memory are read from disk, which can be slow), so the
+		/// visitor sees the count grow while a long range is listed.
+		/// </summary>
+		public const int ExportPageFrames = 20000, ExportPageDays = 400, ExportPageMilliseconds = 500;
 
 		/// <summary>
 		/// Lists the frames from <paramref name="from"/> to <paramref name="to"/> (inclusive) that a video export shows: all of
@@ -139,11 +143,13 @@ namespace Timelapse.Web
 			if (i < 0)
 				i = ~i;
 			int daysRead = 0;
+			long started = Environment.TickCount64;
 			List<string> hms = new List<string>();
 			List<long> spans = new List<long>();
 			for (; i < days.Length && days[i] <= toDay; i++)
 			{
-				if (daysRead > 0 && (r.Frames.Count >= ExportPageFrames || daysRead >= ExportPageDays))
+				if (daysRead > 0 && (r.Frames.Count >= ExportPageFrames || daysRead >= ExportPageDays
+					|| Environment.TickCount64 - started >= ExportPageMilliseconds))
 				{
 					r.Next = days[i].ToString("yyyyMMdd", CultureInfo.InvariantCulture) + "000000";
 					break;

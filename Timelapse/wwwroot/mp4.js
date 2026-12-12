@@ -44,6 +44,79 @@ function u32s(values) {
 	return a;
 }
 
+// ------------------------------------------------------------------ codec levels
+
+// H.264 levels: [level_idc, max macroblocks per frame, max macroblocks per second]
+const AVC_LEVELS = [[30, 1620, 40500], [31, 3600, 108000], [32, 5120, 216000], [40, 8192, 245760], [42, 8704, 522240], [50, 22080, 589824],
+	[51, 36864, 983040], [52, 36864, 2073600], [60, 139264, 4177920], [61, 139264, 8355840], [62, 139264, 16711680]];
+// H.265 levels: [general_level_idc, max luma samples per picture, max luma samples per second]
+const HEVC_LEVELS = [[93, 983040, 33177600], [120, 2228224, 66846720], [123, 2228224, 133693440], [150, 8912896, 267386880], [153, 8912896, 534773760],
+	[156, 8912896, 1069547520], [180, 35651584, 1069547520], [183, 35651584, 2139095040], [186, 35651584, 4278190080]];
+
+/** The lowest level (level_idc, e.g. 51 or 153) that allows a picture size at a frame rate. */
+export function codecLevel(codec, w, h, fps) {
+	if (codec === 'hevc') {
+		const ps = w * h;
+		return (HEVC_LEVELS.find(l => ps <= l[1] && ps * fps <= l[2]) || HEVC_LEVELS[HEVC_LEVELS.length - 1])[0];
+	}
+	const mbs = Math.ceil(w / 16) * Math.ceil(h / 16);
+	return (AVC_LEVELS.find(l => mbs <= l[1] && mbs * fps <= l[2]) || AVC_LEVELS[AVC_LEVELS.length - 1])[0];
+}
+
+/** The index in a NAL unit of its RBSP byte number n (counted from start), skipping emulation prevention bytes. */
+function rbspIndex(nal, start, n) {
+	let zeros = 0;
+	for (let i = start; i < nal.length; i++) {
+		const b = nal[i];
+		if (zeros >= 2 && b === 3) { zeros = 0; continue; }
+		if (n-- === 0) return i;
+		zeros = b === 0 ? zeros + 1 : 0;
+	}
+	return -1;
+}
+
+/**
+ * A copy of an avcC / hvcC record whose level is at least what the picture size and frame rate need, in the record and
+ * in its parameter sets.  The encoder is told a lower frame rate than the video's (see export.js), so the level it writes
+ * can be too low for the video as played.  Levels are only raised.  (Level values are 9 or more, so writing one can't
+ * create a start code or need emulation prevention.)
+ */
+export function withLevel(codec, desc, w, h, fps) {
+	const d = desc.slice();
+	const need = codecLevel(codec, w, h, fps);
+	const raise = i => { if (i >= 0 && i < d.length && d[i] < need) d[i] = need; };
+	try {
+		if (codec === 'hevc') {
+			if (d.length < 23) return desc;
+			raise(12); // general_level_idc
+			let o = 23;
+			for (let a = d[22]; a > 0; a--) {
+				const type = d[o] & 0x3f, count = (d[o + 1] << 8) | d[o + 2];
+				o += 3;
+				for (let k = 0; k < count; k++) {
+					const len = (d[o] << 8) | d[o + 1], nal = o + 2;
+					// profile_tier_level's general_level_idc: RBSP byte 15 of a VPS, 12 of an SPS (after the 2-byte NAL header).
+					if (type === 32) raise(rbspIndex(d.subarray(0, nal + len), nal + 2, 15));
+					else if (type === 33) raise(rbspIndex(d.subarray(0, nal + len), nal + 2, 12));
+					o = nal + len;
+				}
+			}
+		}
+		else {
+			if (d.length < 7) return desc;
+			raise(3); // AVCLevelIndication
+			let o = 6;
+			for (let k = d[5] & 0x1f; k > 0; k--) {
+				const len = (d[o] << 8) | d[o + 1];
+				raise(o + 2 + 3); // the SPS's level_idc: after the NAL header, profile_idc and the constraint flags
+				o += 2 + len;
+			}
+		}
+	}
+	catch { return desc; }
+	return d;
+}
+
 const MATRIX = concat([u(4, 0x00010000), u(4, 0), u(4, 0), u(4, 0), u(4, 0x00010000), u(4, 0), u(4, 0), u(4, 0), u(4, 0x40000000)]);
 
 /**
@@ -131,7 +204,7 @@ function stsd(track) {
 		u(4, 0), u(2, 1),                      // reserved, frame_count
 		u(32, 0),                              // compressorname
 		u(2, 0x0018), u(2, 0xffff),            // depth, pre_defined = -1
-		box(configType, d),
+		box(configType, withLevel(track.codec, d, track.width, track.height, track.fps)),
 		box('pasp', u(4, 1), u(4, 1))));
 	return fullBox('stsd', 0, 0, u(4, entries.length), ...entries);
 }

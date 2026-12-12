@@ -20,9 +20,11 @@ The visitor's browser downloads every image in the chosen range and encodes the 
 - **Format:** H.264 or H.265. H.265 is offered only if the browser can encode it.
 - **Size:** the camera's own size, or a smaller standard height.
 - **Frame rate:** 1 to 120 fps, default 30.
-- **Bit rate:** the default scales with size and frame rate, and can be changed.
+- **Rate control:**
+  - **Target bit rate:** the default scales with size and frame rate, and can be changed. The file size is known in advance.
+  - **Constant quality:** a quantizer from 0 to 51 (default 26) given with every frame, the nearest thing WebCodecs has to x264's CRF. Lower is better quality and a bigger file: 6 lower makes the file about twice as big. The file size isn't known in advance. It is offered only where the encoder supports it: hardware encoders usually do, Chrome's software H.264 encoder doesn't.
 
-Before starting, the panel shows the number of images, the video's length, the estimated file size and how much image data will be downloaded.
+Before starting, the panel shows the number of images, the video's length, the estimated file size (for a target bit rate) and how much image data will be downloaded, less the images already kept in the browser. While encoding, it also shows the projected file size.
 
 ## How it works
 
@@ -32,13 +34,16 @@ Before starting, the panel shows the number of images, the video's length, the e
    - A page holds at least one day, then stops before 400 days or 20,000 frames.
    - The endpoint answers 404 to clients that are not on the export allow list, or that cannot see the camera.
 2. **Fetch and decode.**
-   - Images come from the same `/img/` URLs as the viewer.
+   - Images come from the same `/img/` URLs as the viewer, unless they are kept in the browser (see below).
    - A bounded number of images are fetched ahead and decoded with `createImageBitmap`. That number depends on the image size, with about 400 MB of decoded images at most.
    - When exporting every image, the browser asks the server to read each day ahead (`/day/…?warm=`), as playback does.
    - Images that no longer exist repeat the previous image.
    - A failed download is retried 4 times, then the export stops with an error and can be resumed.
 3. **Encode.**
-   - WebCodecs `VideoEncoder` (hardware where the browser offers it), with H.264 High/Main/Baseline or H.265 Main. The level is chosen from the size and frame rate.
+   - WebCodecs `VideoEncoder` (hardware where the browser offers it), with H.264 High/Main/Baseline or H.265 Main.
+   - The encoder is told at most 30 fps, with the bit rate scaled so each frame gets the same bits. Encoding isn't real time, so the frame rate only feeds the encoder's rate control, and the MP4 file sets the real frame rate. Hardware encoders often refuse large pictures at high frame rates: one tested took 1440p and 4K only up to 30 fps, which left 4K at 120 fps with no H.265 encoder at all. Chrome's software H.264 encoder overshot the bit rate by 75% at 120 fps but hit it within 1% at 30 fps.
+   - Because of that, the level the encoder writes fits its 30 fps. When the MP4 is written, the level in the avcC / hvcC record and in its parameter sets (SPS, and VPS for H.265) is raised to what the size and real frame rate need.
+   - There are no encoder presets: WebCodecs offers no speed/quality preset, only `latencyMode` (`quality` is used) and a hardware/software preference.
    - Images of a different size are scaled to fit, with black bars, on an `OffscreenCanvas`.
    - There is no throttling: the export runs as fast as downloading, decoding and encoding allow. The panel shows the encoding rate in frames per second, the percentage done and the time left.
 4. **Save as it goes.**
@@ -60,8 +65,17 @@ The panel lists every saved export of every camera:
 
 - its range, images, format and status (running, paused, interrupted, running in another tab, failed, done);
 - **Resume**, **Pause**, **Download** and **Delete** buttons;
-- the storage the exports use, with the site's total browser storage use and quota;
-- **Delete all saved exports**, which stops a running export and asks for confirmation first.
+- the storage the exports and kept images use, with the site's total browser storage use and quota;
+- **Delete kept images**;
+- **Delete all saved exports** (and kept images), which stops a running export and asks for confirmation first.
+
+## Kept images
+
+The browser's own HTTP cache is usually much smaller than an export's images (1.6 GB for 1,709 4K images is common), so exporting the same range twice would download everything again. Instead, downloaded images are kept in IndexedDB (`images`, keyed by camera and timestamp, with running totals in `meta`) and used by later exports.
+
+- On by default; a checkbox in the panel turns it off (stored in `localStorage` as `tl.exportKeepImages`).
+- Images stop being kept once the site uses 70% of its storage quota, so they can't crowd out the exports themselves.
+- Images are immutable once archived (the same assumption as their `immutable` HTTP caching), so kept copies never need checking.
 
 A dot on the export button means that an export is unfinished.
 

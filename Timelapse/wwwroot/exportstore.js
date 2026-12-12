@@ -5,6 +5,8 @@
 //   jobs      { id, ...settings and progress }  (see export.js)
 //   frames    { id, list: ["yyyyMMddHHmmss", ...] }  the images of a job, in order
 //   segments  { job, index, data: Blob, sizes, keys, frames, desc }  encoded video; each starts with a key frame
+//   images    { camera, ts, data: Blob, size }  downloaded camera images kept for later exports (optional; see export.js)
+//   meta      { key: 'images', bytes, count }  totals of the images store, updated with it
 
 const DB_NAME = 'timelapse-export';
 let dbPromise = null;
@@ -24,12 +26,18 @@ function done(tx) {
 export function openDb() {
 	if (!dbPromise) {
 		dbPromise = new Promise((resolve, reject) => {
-			const r = indexedDB.open(DB_NAME, 1);
-			r.onupgradeneeded = () => {
+			const r = indexedDB.open(DB_NAME, 2);
+			r.onupgradeneeded = e => {
 				const db = r.result;
-				db.createObjectStore('jobs', { keyPath: 'id' });
-				db.createObjectStore('frames', { keyPath: 'id' });
-				db.createObjectStore('segments', { keyPath: ['job', 'index'] });
+				if (e.oldVersion < 1) {
+					db.createObjectStore('jobs', { keyPath: 'id' });
+					db.createObjectStore('frames', { keyPath: 'id' });
+					db.createObjectStore('segments', { keyPath: ['job', 'index'] });
+				}
+				if (e.oldVersion < 2) {
+					db.createObjectStore('images', { keyPath: ['camera', 'ts'] });
+					db.createObjectStore('meta', { keyPath: 'key' });
+				}
 			};
 			r.onsuccess = () => {
 				const db = r.result;
@@ -132,11 +140,68 @@ export async function deleteJob(id) {
 	await done(tx);
 }
 
-/** Deletes every job. */
+/** Deletes every job and every kept image. */
 export async function clearAll() {
 	const db = await openDb();
-	const tx = db.transaction(['jobs', 'frames', 'segments'], 'readwrite');
-	for (const n of ['jobs', 'frames', 'segments']) tx.objectStore(n).clear();
+	const names = ['jobs', 'frames', 'segments', 'images', 'meta'];
+	const tx = db.transaction(names, 'readwrite');
+	for (const n of names) tx.objectStore(n).clear();
+	await done(tx);
+}
+
+// ------------------------------------------------------------------ kept images
+
+/** A kept image (a Blob), or null. */
+export async function getImage(camera, ts) {
+	const { s } = await store('images', 'readonly');
+	const r = await req(s.get([camera, ts]));
+	return r ? r.data : null;
+}
+
+/** Keeps a downloaded image, unless it is kept already, and updates the totals in the same transaction. */
+export async function putImage(camera, ts, blob) {
+	const db = await openDb();
+	const tx = db.transaction(['images', 'meta'], 'readwrite');
+	const images = tx.objectStore('images'), meta = tx.objectStore('meta');
+	const k = images.getKey([camera, ts]);
+	k.onsuccess = () => {
+		if (k.result !== undefined) return;
+		images.put({ camera, ts, data: blob, size: blob.size });
+		const m = meta.get('images');
+		m.onsuccess = () => {
+			const t = m.result || { key: 'images', bytes: 0, count: 0 };
+			t.bytes += blob.size;
+			t.count++;
+			meta.put(t);
+		};
+	};
+	await done(tx);
+}
+
+/** Totals of the kept images: { bytes, count }. */
+export async function imageTotals() {
+	const { s } = await store('meta', 'readonly');
+	const t = await req(s.get('images'));
+	return t ? { bytes: t.bytes, count: t.count } : { bytes: 0, count: 0 };
+}
+
+/** How many of a camera's images (timestamps, ascending) are kept. */
+export async function countKept(camera, frames) {
+	if (!frames.length) return 0;
+	const { s } = await store('images', 'readonly');
+	const keys = await req(s.getAllKeys(IDBKeyRange.bound([camera, frames[0]], [camera, frames[frames.length - 1]])));
+	const kept = new Set(keys.map(k => k[1]));
+	let n = 0;
+	for (const ts of frames) if (kept.has(ts)) n++;
+	return n;
+}
+
+/** Deletes every kept image. */
+export async function clearImages() {
+	const db = await openDb();
+	const tx = db.transaction(['images', 'meta'], 'readwrite');
+	tx.objectStore('images').clear();
+	tx.objectStore('meta').clear();
 	await done(tx);
 }
 

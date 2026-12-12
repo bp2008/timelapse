@@ -129,8 +129,9 @@ export function formatTemp(t) {
 	return Number.isFinite(n) ? Math.round(n) + '°F' : null;
 }
 
-/** Shows a transient message. */
+/** Shows a transient message, and writes it to the browser console (where it can be copied). */
 export function toast(message, isError) {
+	if (isError) console.error(message); else console.info(message);
 	let host = document.querySelector('.toasts');
 	if (!host) {
 		host = el('div', { class: 'toasts', role: 'status', 'aria-live': 'polite' });

@@ -4,15 +4,29 @@
 // Encoded video is saved in IndexedDB as it is made (see exportstore.js), in segments that each start with a key frame,
 // so an export can be paused, or interrupted by closing the page, and resumed later from the last saved segment.  Only one
 // export runs at a time in a page, and a Web Lock keeps two pages from running the same export.
-import { el, iconButton, getJSON, imageUrl, toast, clamp, formatDateTime, sleep } from './util.js';
+import { el, iconButton, getJSON, imageUrl, toast, clamp, formatDate, formatDateTime, sleep } from './util.js';
 import * as store from './exportstore.js';
-import { buildMp4 } from './mp4.js';
+import { buildMp4, codecLevel } from './mp4.js';
 
 const STEP_NAMES = { all: 'Every image', hour: 'One per hour', day: 'One per day' };
 const KEY_FRAME_SECONDS = 2;          // a key frame (and a saved segment) every this many seconds of video
 const DECODED_BUDGET = 400 * 1024 * 1024; // approximate memory for decoded images waiting to be encoded
 const MAX_ENCODE_QUEUE = 6;
 const BITS_PER_PIXEL = { avc: 0.1, hevc: 0.06 }; // default bit rate per pixel and frame (timelapses change a lot each frame)
+// The highest frame rate an encoder is told.  Encoding isn't real time, so the frame rate only matters to the encoder's
+// rate control, which spends bitrate / framerate per frame.  A faster video is encoded as if it were this fast, at the same
+// bits per frame, and the MP4 file sets the real frame rate.  Hardware encoders often refuse large pictures at high frame
+// rates (one tested refused anything above 1080p at more than 30 fps), and Chrome's software H.264 encoder overshot the
+// bit rate by 75% at 120 fps but hit it within 1% at 30.
+const MAX_ENCODER_FPS = 30;
+const DEFAULT_QUALITY = 26; // constant quality: the quantizer (0-51, lower is better)
+const KEEP_IMAGES_KEY = 'tl.exportKeepImages';
+const KEEP_IMAGES_MAX_USE = 0.7; // stop keeping images once the site uses this share of its storage quota
+
+/** Whether downloaded images are kept in this browser for later exports (on unless turned off). */
+function keepImagesSetting() {
+	try { return localStorage.getItem(KEEP_IMAGES_KEY) !== '0'; } catch { return true; }
+}
 
 // ------------------------------------------------------------------ helpers
 
@@ -31,6 +45,23 @@ function inputToTs(v) {
 }
 
 /** A time input value ("HH:mm" or "HH:mm:ss") to "HHmmss", or null. */
+/** Milliseconds since 1970 of a 14-digit timestamp's wall-clock time, for measuring how far through a range a count is. */
+function tsMs(ts) {
+	return Date.UTC(+ts.substr(0, 4), +ts.substr(4, 2) - 1, +ts.substr(6, 2), +ts.substr(8, 2), +ts.substr(10, 2), +ts.substr(12, 2));
+}
+
+/** How far through the chosen range (0 to 1) a frame list being counted has got. */
+function countedFraction(plan, p) {
+	if (!plan.through) return 0;
+	return clamp((tsMs(plan.through) - tsMs(p.from)) / Math.max(1, tsMs(p.to) - tsMs(p.from)), 0, 1);
+}
+
+/** The last day a frame list being counted has covered, as a timestamp ("through" is the start of the next day to count). */
+function countedThrough(plan) {
+	const d = new Date(tsMs(plan.through) - 1000);
+	return d.getUTCFullYear() + pad(d.getUTCMonth() + 1) + pad(d.getUTCDate()) + '235959';
+}
+
 function timeToHms(v) {
 	const m = /^(\d{2}):(\d{2})(?::(\d{2}))?/.exec(v || '');
 	return m ? m[1] + m[2] + (m[3] || '00') : null;
@@ -59,37 +90,32 @@ export function unsupportedReason() {
 	return null;
 }
 
-// H.264 levels: [level_idc, max macroblocks per frame, max macroblocks per second]
-const AVC_LEVELS = [[30, 1620, 40500], [31, 3600, 108000], [32, 5120, 216000], [40, 8192, 245760], [42, 8704, 522240], [50, 22080, 589824],
-	[51, 36864, 983040], [52, 36864, 2073600], [60, 139264, 4177920], [61, 139264, 8355840], [62, 139264, 16711680]];
-// H.265 levels: [general_level_idc, max luma samples per picture, max luma samples per second]
-const HEVC_LEVELS = [[93, 983040, 33177600], [120, 2228224, 66846720], [123, 2228224, 133693440], [150, 8912896, 267386880], [153, 8912896, 534773760],
-	[156, 8912896, 1069547520], [180, 35651584, 1069547520], [183, 35651584, 2139095040], [186, 35651584, 4278190080]];
-
 /** Codec strings to try, best first, for a size and frame rate. */
 function codecStrings(codec, w, h, fps) {
-	if (codec === 'hevc') {
-		const ps = w * h;
-		const lv = (HEVC_LEVELS.find(l => ps <= l[1] && ps * fps <= l[2]) || HEVC_LEVELS[HEVC_LEVELS.length - 1])[0];
-		return ['hvc1.1.6.L' + lv + '.B0'];
-	}
-	const mbs = Math.ceil(w / 16) * Math.ceil(h / 16);
-	const lv = (AVC_LEVELS.find(l => mbs <= l[1] && mbs * fps <= l[2]) || AVC_LEVELS[AVC_LEVELS.length - 1])[0].toString(16).padStart(2, '0');
-	return ['avc1.6400' + lv, 'avc1.4d00' + lv, 'avc1.42e0' + lv]; // High, Main, Constrained Baseline
+	const lv = codecLevel(codec, w, h, fps);
+	if (codec === 'hevc') return ['hvc1.1.6.L' + lv + '.B0'];
+	const hex = lv.toString(16).padStart(2, '0');
+	return ['avc1.6400' + hex, 'avc1.4d00' + hex, 'avc1.42e0' + hex]; // High, Main, Constrained Baseline
 }
 
-/** Finds an encoder configuration the browser supports, or null. */
-export async function findConfig(codec, width, height, fps, bitrate) {
-	for (const c of codecStrings(codec, width, height, fps)) {
-		const config = {
-			codec: c, width, height, bitrate, framerate: fps, bitrateMode: 'variable', latencyMode: 'quality',
-			[codec]: { format: codec },
-		};
-		try {
-			const r = await VideoEncoder.isConfigSupported(config);
-			if (r.supported) return config;
+/**
+ * Finds an encoder configuration the browser supports, or null.  Its framerate is at most MAX_ENCODER_FPS (lower if
+ * the encoder needs it) and its bitrate is scaled to match, so each frame gets the bits it would get at the video's fps.
+ * With quantizer set, the encoder works at constant quality instead (a quantizer is given with each frame).
+ */
+export async function findConfig(codec, width, height, fps, bitrate, quantizer = false) {
+	for (const encFps of new Set([Math.min(fps, MAX_ENCODER_FPS), Math.min(fps, 24), Math.min(fps, 15)])) {
+		for (const c of codecStrings(codec, width, height, encFps)) {
+			const config = {
+				codec: c, width, height, framerate: encFps, latencyMode: 'quality', [codec]: { format: codec },
+				...(quantizer ? { bitrateMode: 'quantizer' } : { bitrate: Math.round(bitrate * encFps / fps), bitrateMode: 'variable' }),
+			};
+			try {
+				const r = await VideoEncoder.isConfigSupported(config);
+				if (r.supported) return config;
+			}
+			catch { /* invalid for this browser: try the next */ }
 		}
-		catch { /* invalid for this browser: try the next */ }
 	}
 	return null;
 }
@@ -125,6 +151,7 @@ class Runner {
 	constructor(job, frames) {
 		this.job = job;
 		this.frames = frames;
+		this.encFps = job.config.framerate || job.fps; // lower than job.fps for fast videos: see MAX_ENCODER_FPS
 		this.stopRequested = false;
 		this.failure = null;
 		this.pending = [];         // encoded samples of the segment being made
@@ -135,6 +162,8 @@ class Runner {
 		this.rateSamples = [];     // [time, encoded] for the encoding rate
 		this.rate = 0;
 		this.started = 0;
+		this.keep = false;         // keep downloaded images (set when the run starts)
+		this.kept = 0;             // images kept by this run
 	}
 
 	get progress() {
@@ -166,7 +195,10 @@ class Runner {
 		await store.deleteSegmentsFrom(job.id, job.segments);
 		manager.notify('state');
 
+		this.keep = keepImagesSetting() && await this.roomForImages();
 		const W = job.width, H = job.height, fps = job.fps;
+		const encFps = this.encFps; // frames are timed at the encoder's frame rate; the MP4 file has the real one
+		const quantizer = job.config.bitrateMode === 'quantizer' ? { [job.codec]: { quantizer: job.qp } } : null;
 		const encoder = new VideoEncoder({
 			output: (chunk, meta) => { try { this.onChunk(chunk, meta); } catch (e) { this.fail(e); } },
 			error: e => this.fail(e),
@@ -207,8 +239,8 @@ class Runner {
 				if (this.stopRequested || this.failure) { src?.close(); break; }
 				if (src) { prev?.close(); prev = src; }
 				else { job.missing++; src = prev; } // gone from the archive since the list was made: repeat the previous image
-				const timestamp = Math.round(i * 1e6 / fps);
-				const duration = Math.round(1e6 / fps);
+				const timestamp = Math.round(i * 1e6 / encFps);
+				const duration = Math.round(1e6 / encFps);
 				let frame;
 				if (src && src.width === W && src.height === H)
 					frame = new VideoFrame(src, { timestamp, duration, alpha: 'discard' });
@@ -222,7 +254,7 @@ class Runner {
 					}
 					frame = new VideoFrame(canvas, { timestamp, duration, alpha: 'discard' });
 				}
-				encoder.encode(frame, { keyFrame: (i - startAt) % gop === 0 });
+				encoder.encode(frame, { keyFrame: (i - startAt) % gop === 0, ...quantizer });
 				frame.close();
 				while (encoder.encodeQueueSize > MAX_ENCODE_QUEUE && !this.failure)
 					await Promise.race([new Promise(r => encoder.addEventListener('dequeue', r, { once: true })), sleep(50)]);
@@ -259,8 +291,32 @@ class Runner {
 		manager.notify('state');
 	}
 
-	/** Fetches and decodes an image.  Null if the image no longer exists or can't be decoded. */
+	/** Whether the site has room to keep more images (they must not crowd out the exports themselves). */
+	async roomForImages() {
+		const est = await store.estimate();
+		return !est.quota || (est.usage || 0) < est.quota * KEEP_IMAGES_MAX_USE;
+	}
+
+	/** Keeps a downloaded image for later exports, in the background, while there is room. */
+	keepImage(ts, blob) {
+		if (!this.keep) return;
+		if (++this.kept % 50 === 0) {
+			this.roomForImages().then(ok => {
+				if (!ok && this.keep) { this.keep = false; console.info('Stopped keeping downloaded images: the browser storage for this site is ' + Math.round(KEEP_IMAGES_MAX_USE * 100) + '% full.'); }
+			});
+		}
+		store.putImage(this.job.camera, ts, blob).catch(e => {
+			if (this.keep) { this.keep = false; console.warn('Stopped keeping downloaded images: ' + errorText(e), e); }
+		});
+	}
+
+	/** Fetches and decodes an image (from the kept images if it is there).  Null if the image no longer exists or can't be decoded. */
 	async load(ts, signal) {
+		try {
+			const kept = await store.getImage(this.job.camera, ts);
+			if (kept) return await createImageBitmap(kept);
+		}
+		catch { /* not readable or damaged: download it */ }
 		for (let attempt = 0; ; attempt++) {
 			let blob;
 			try {
@@ -275,15 +331,18 @@ class Runner {
 				await sleep(1000 * 2 ** attempt, signal); // the connection may come back
 				continue;
 			}
-			try { return await createImageBitmap(blob); }
+			let bitmap;
+			try { bitmap = await createImageBitmap(blob); }
 			catch { return null; } // a damaged image: treated like a missing one
+			this.keepImage(ts, blob);
+			return bitmap;
 		}
 	}
 
 	onChunk(chunk, meta) {
 		const d = meta && meta.decoderConfig && meta.decoderConfig.description;
 		if (d) this.curDesc = this.descIndex(ArrayBuffer.isView(d) ? new Uint8Array(d.buffer, d.byteOffset, d.byteLength) : new Uint8Array(d));
-		const frame = Math.round(chunk.timestamp * this.job.fps / 1e6);
+		const frame = Math.round(chunk.timestamp * this.encFps / 1e6);
 		const key = chunk.type === 'key';
 		if (key && this.pending.length) this.commitPending();
 		if (!this.pending.length) {
@@ -339,7 +398,10 @@ class Runner {
 	}
 
 	fail(e) {
-		if (!this.failure) this.failure = e || new Error('Unknown error');
+		if (!this.failure) {
+			this.failure = e || new Error('Unknown error');
+			if (!(e instanceof store.JobDeleted)) console.error('Export ' + this.job.fileName + ' failed:', e);
+		}
 		this.stopRequested = true;
 	}
 
@@ -406,13 +468,17 @@ export async function unfinishedCount() {
 export class ExportPanel {
 	constructor(viewer) {
 		this.v = viewer;
-		this.plan = null;      // { key, frames, bytes, complete } from the server's frame list
+		this.plan = null;      // { key, frames, bytes, through, complete } from the server's frame list
 		this.planAbort = null;
 		this.rows = new Map();
 		this.atEdited = false;
 		this.bitrateEdited = false;
 		this.build();
-		this.onManager = kind => { if (this.dialog.open) { if (kind === 'progress') this.updateRunningRow(); else this.refreshJobs(); } };
+		this.onManager = kind => {
+			if (!this.dialog.open) return;
+			if (kind === 'progress') this.updateRunningRow();
+			else { this.refreshJobs(); this.updateKept(); }
+		};
 		manager.listeners.add(this.onManager);
 	}
 
@@ -426,6 +492,7 @@ export class ExportPanel {
 
 		const reason = unsupportedReason();
 		if (reason) {
+			console.warn(reason);
 			this.body.append(el('p', { class: 'ex-error', text: reason }));
 			return;
 		}
@@ -447,6 +514,12 @@ export class ExportPanel {
 		this.sizeSel = el('select');
 		this.fpsIn = el('input', { type: 'number', min: '1', max: '120', step: '1', value: '30', inputmode: 'numeric' });
 		this.bitrateIn = el('input', { type: 'number', min: '0.1', max: '200', step: '0.1', inputmode: 'decimal' });
+		this.modeSel = el('select');
+		this.modeSel.append(el('option', { value: 'bitrate', text: 'Target bit rate' }), el('option', { value: 'quality', text: 'Constant quality' }));
+		this.qpIn = el('input', { type: 'number', min: '0', max: '51', step: '1', value: String(DEFAULT_QUALITY), inputmode: 'numeric' });
+		this.bitrateField = field('Bit rate (Mbit/s)', this.bitrateIn);
+		this.qpField = field('Quality (0–51)', this.qpIn);
+		this.modeHelp = el('p', { class: 'ex-help' });
 		this.estimate = el('div', { class: 'ex-estimate', role: 'status' });
 		this.startBtn = el('button', { type: 'button', class: 'ex-btn primary', text: 'Start export', onclick: () => this.start() });
 
@@ -460,13 +533,21 @@ export class ExportPanel {
 			el('div', { class: 'ex-row' }, field('End', this.toIn), useCurrent(this.toIn)),
 			field('Images', this.stepSel), this.atField, this.hourHelp,
 			el('div', { class: 'ex-cols' }, field('Format', this.codecSel), field('Size', this.sizeSel)),
-			el('div', { class: 'ex-cols' }, field('Frame rate (fps)', this.fpsIn), field('Bit rate (Mbit/s)', this.bitrateIn)),
+			field('Rate control', this.modeSel),
+			el('div', { class: 'ex-cols' }, field('Frame rate (fps)', this.fpsIn), this.bitrateField, this.qpField),
+			this.modeHelp,
 			this.estimate, this.startBtn);
 
 		this.storageText = el('p', { class: 'ex-help' });
+		this.keepIn = el('input', { type: 'checkbox' });
+		this.keepIn.checked = keepImagesSetting();
+		this.keepIn.addEventListener('change', () => { try { localStorage.setItem(KEEP_IMAGES_KEY, this.keepIn.checked ? '1' : '0'); } catch { } });
+		const keep = el('label', { class: 'ex-check' }, this.keepIn, el('span', { text: 'Keep downloaded images in this browser, so exporting them again doesn’t download them again' }));
 		this.list = el('ul', { class: 'ex-list' });
+		this.clearImagesBtn = el('button', { type: 'button', class: 'ex-btn', text: 'Delete kept images', onclick: () => this.clearImages() });
 		this.clearBtn = el('button', { type: 'button', class: 'ex-btn danger', text: 'Delete all saved exports', onclick: () => this.clearAll() });
-		const jobs = el('section', { class: 'ex-section' }, el('h3', { text: 'Saved exports' }), this.storageText, this.list, this.clearBtn);
+		const jobs = el('section', { class: 'ex-section' }, el('h3', { text: 'Saved exports' }), this.storageText, keep, this.list,
+			el('div', { class: 'ex-buttons' }, this.clearImagesBtn, this.clearBtn));
 		this.body.append(form, jobs);
 
 		const onRange = () => {
@@ -477,12 +558,15 @@ export class ExportPanel {
 		this.toIn.addEventListener('input', onRange);
 		this.stepSel.addEventListener('change', () => this.updateForm(true));
 		this.atIn.addEventListener('input', () => { this.atEdited = true; this.updateForm(true); });
-		this.codecSel.addEventListener('change', () => this.updateForm(false));
-		this.sizeSel.addEventListener('change', () => this.updateForm(false));
+		this.codecSel.addEventListener('change', () => { this.updateForm(false); this.checkQuality(); });
+		this.sizeSel.addEventListener('change', () => { this.updateForm(false); this.checkQuality(); });
 		this.fpsIn.addEventListener('input', () => this.updateForm(false));
 		this.bitrateIn.addEventListener('input', () => { this.bitrateEdited = true; this.updateForm(false); });
+		this.modeSel.addEventListener('change', () => this.updateForm(false));
+		this.qpIn.addEventListener('input', () => this.updateForm(false));
 		onRange();
 		this.checkHevc();
+		this.checkQuality();
 	}
 
 	/** Size choices: the camera's own size and smaller standard heights with the same shape. */
@@ -510,6 +594,19 @@ export class ExportPanel {
 		}
 	}
 
+	/** Constant quality is offered only where the encoder supports it (hardware encoders usually do; software H.264 doesn't). */
+	async checkQuality() {
+		const opt = this.modeSel.querySelector('option[value=quality]');
+		const [w, h] = this.sizeSel.value.split('x').map(Number);
+		const codec = this.codecSel.value;
+		const token = this.qualityToken = {};
+		const cfg = await findConfig(codec, w, h, 30, 1e6, true);
+		if (token !== this.qualityToken) return; // the form changed meanwhile
+		opt.disabled = !cfg;
+		opt.textContent = cfg ? 'Constant quality' : 'Constant quality (not available for this format and size)';
+		if (!cfg && this.modeSel.value === 'quality') { this.modeSel.value = 'bitrate'; this.updateForm(false); }
+	}
+
 	/** The form's values, or a reason they aren't usable. */
 	params() {
 		const from = inputToTs(this.fromIn.value), to = inputToTs(this.toIn.value);
@@ -519,13 +616,16 @@ export class ExportPanel {
 		const fps = Math.round(+this.fpsIn.value);
 		const codec = this.codecSel.value;
 		const bitrate = Math.round(+this.bitrateIn.value * 1e6);
+		const mode = this.modeSel.value;
+		const qp = +this.qpIn.value;
 		let error = null;
 		if (!from || !to) error = 'Choose a start and an end.';
 		else if (to < from) error = 'The end is before the start.';
 		else if (step === 'day' && !at) error = 'Choose a time of day.';
 		else if (!(fps >= 1 && fps <= 120)) error = 'The frame rate must be between 1 and 120.';
-		else if (!(bitrate >= 1e5 && bitrate <= 2e8)) error = 'The bit rate must be between 0.1 and 200 Mbit/s.';
-		return { from, to, step, at, w, h, fps, codec, bitrate, error, key: [this.v.cameraId, from, to, step, at].join('|') };
+		else if (mode === 'bitrate' && !(bitrate >= 1e5 && bitrate <= 2e8)) error = 'The bit rate must be between 0.1 and 200 Mbit/s.';
+		else if (mode === 'quality' && !(Number.isInteger(qp) && qp >= 0 && qp <= 51)) error = 'The quality must be a whole number from 0 to 51.';
+		return { from, to, step, at, w, h, fps, codec, bitrate, mode, qp, error, key: [this.v.cameraId, from, to, step, at].join('|') };
 	}
 
 	updateForm(rangeChanged) {
@@ -534,6 +634,12 @@ export class ExportPanel {
 		const f = inputToTs(this.fromIn.value);
 		this.hourHelp.hidden = step !== 'hour' || !f;
 		if (f) this.hourHelp.textContent = 'Each hour, the image nearest to ' + f.substr(10, 2) + ':' + f.substr(12, 2) + ' past the hour (the start’s minutes and seconds).';
+		const quality = this.modeSel.value === 'quality';
+		this.bitrateField.hidden = quality;
+		this.qpField.hidden = !quality;
+		this.modeHelp.textContent = quality
+			? 'Every image gets the same quality, so the file is as big as the images need.  Lower numbers mean better quality and bigger files: 6 lower makes the file about twice as big.  20 is very high quality; 26 is the default.'
+			: 'The encoder aims for this average bit rate, so the file size is known in advance.  Images with a lot of detail get less quality than at constant quality.';
 		if (!this.bitrateEdited) {
 			const [w, h] = this.sizeSel.value.split('x').map(Number);
 			const fps = clamp(Math.round(+this.fpsIn.value) || 30, 1, 120);
@@ -550,7 +656,8 @@ export class ExportPanel {
 		this.plan = null;
 		if (!p.from || !p.to || p.to < p.from || (p.step === 'day' && !p.at)) { this.showEstimate(); return; }
 		const abort = this.planAbort = new AbortController();
-		const plan = { key: p.key, frames: [], bytes: 0, complete: false, error: null };
+		// through: where the next page starts; the images before it are counted.
+		const plan = { key: p.key, frames: [], bytes: 0, through: null, complete: false, error: null };
 		this.plan = plan;
 		this.showEstimate();
 		await sleep(250, abort.signal); // typing in a field: wait for a pause
@@ -562,24 +669,48 @@ export class ExportPanel {
 				const r = await getJSON('/api/cameras/' + encodeURIComponent(this.v.cameraId) + '/frames?' + q, abort.signal);
 				plan.frames.push(...r.frames);
 				plan.bytes += r.bytes;
-				from = r.next;
+				from = plan.through = r.next;
 				if (!abort.signal.aborted) this.showEstimate();
 			}
 			plan.complete = !abort.signal.aborted;
+			if (plan.complete) this.updateKept();
 		}
 		catch (e) {
 			if (abort.signal.aborted) return;
 			plan.error = e.status === 404 ? 'Video export is not available for this camera from your network.' : 'The list of images could not be loaded: ' + e.message;
+			console.error(plan.error, e);
 		}
 		if (!abort.signal.aborted) this.showEstimate();
+	}
+
+	/** Counts how many of the planned images are kept in this browser (they won't be downloaded). */
+	async updateKept() {
+		const plan = this.plan;
+		if (!plan || !plan.complete) return;
+		try { plan.kept = await store.countKept(this.v.cameraId, plan.frames); }
+		catch { plan.kept = 0; }
+		if (plan === this.plan) this.showEstimate();
+	}
+
+	/** The estimate's text about downloading the images. */
+	downloadText(plan) {
+		const n = plan.frames.length, k = plan.complete ? plan.kept || 0 : 0;
+		if (!k) return 'Downloads about ' + formatBytes(plan.bytes) + ' of images.';
+		if (k >= n) return 'All the images are kept in this browser: nothing to download.';
+		return 'Downloads about ' + formatBytes(plan.bytes * (n - k) / n) + ' of images (' + nf.format(k) + ' of ' + nf.format(n) + ' are kept in this browser).';
 	}
 
 	showEstimate() {
 		const p = this.params();
 		const plan = this.plan && this.plan.key === p.key ? this.plan : null;
-		let lines = [], ok = false;
+		let lines = [], ok = false, progress = null;
 		if (p.error) lines.push(p.error);
-		else if (!plan) lines.push('Counting images…');
+		else if (!plan || (!plan.complete && !plan.error && !plan.frames.length)) {
+			// Nothing counted yet: a moving bar until the first page arrives, then how far through the range the count is.
+			const done = plan?.through ? countedFraction(plan, p) : null;
+			lines.push('Counting images' + (done != null ? ': ' + Math.floor(done * 100) + '% (through ' + formatDate(countedThrough(plan)) + ')' : '') + '…');
+			progress = done;
+		}
 		else if (plan.error) lines.push(plan.error);
 		else {
 			const n = plan.frames.length;
@@ -587,12 +718,29 @@ export class ExportPanel {
 			if (!counting && n === 0) lines.push('There are no images in this range.');
 			else {
 				const secs = n / p.fps;
-				lines.push((counting ? 'So far ' : '') + nf.format(n) + (n === 1 ? ' image' : ' images') + ' → ' + formatDuration(secs) + ' of video at ' + p.fps + ' fps' + (counting ? '…' : '.'));
-				lines.push('File size: about ' + formatBytes(p.bitrate * secs / 8 + n * 12) + '.  Downloads about ' + formatBytes(plan.bytes) + ' of images.');
-				ok = !counting;
+				if (counting) {
+					const done = countedFraction(plan, p);
+					lines.push('Counting images: ' + Math.floor(done * 100) + '%' + (plan.through ? ' (through ' + formatDate(countedThrough(plan)) + ')' : '') + '…');
+					lines.push('So far ' + nf.format(n) + (n === 1 ? ' image' : ' images') + ' → ' + formatDuration(secs) + ' of video at ' + p.fps + ' fps'
+						+ (p.mode === 'bitrate' ? ', about ' + formatBytes(p.bitrate * secs / 8 + n * 12) : '') + '. ' + this.downloadText(plan));
+					progress = done;
+				}
+				else {
+					lines.push(nf.format(n) + (n === 1 ? ' image' : ' images') + ' → ' + formatDuration(secs) + ' of video at ' + p.fps + ' fps.');
+					lines.push((p.mode === 'bitrate' ? 'File size: about ' + formatBytes(p.bitrate * secs / 8 + n * 12) + '.' : 'File size: known as the export goes (constant quality).') + '  ' + this.downloadText(plan));
+					ok = true;
+				}
 			}
 		}
-		this.estimate.replaceChildren(...lines.map(t => el('p', { text: t })));
+		const counting = !p.error && (!plan || (!plan.complete && !plan.error));
+		const nodes = lines.map(t => el('p', { text: t }));
+		if (counting) {
+			// Without a value, a progress element shows as busy (moving) rather than at a fraction.
+			const bar = el('progress', { class: 'ex-counting', max: '1', 'aria-label': 'Counting images' });
+			if (progress != null) bar.value = progress;
+			nodes.splice(1, 0, bar);
+		}
+		this.estimate.replaceChildren(...nodes);
 		this.startBtn.disabled = !ok || !!manager.runner;
 		this.startBtn.title = manager.runner ? 'Another export is running' : '';
 	}
@@ -603,9 +751,10 @@ export class ExportPanel {
 		if (p.error || !plan || plan.key !== p.key || !plan.complete || !plan.frames.length) return;
 		this.startBtn.disabled = true;
 		try {
-			const config = await findConfig(p.codec, p.w, p.h, p.fps, p.bitrate);
+			const quality = p.mode === 'quality';
+			const config = await findConfig(p.codec, p.w, p.h, p.fps, p.bitrate, quality);
 			if (!config) {
-				toast('This browser can’t encode ' + (p.codec === 'hevc' ? 'H.265' : 'H.264') + ' at ' + p.w + ' × ' + p.h + ', ' + p.fps + ' fps.  Choose a smaller size or the other format.', true);
+				toast('This browser can’t encode ' + (p.codec === 'hevc' ? 'H.265' : 'H.264') + ' at ' + p.w + ' × ' + p.h + (quality ? ' at constant quality.  Choose a target bit rate instead.' : '.  Choose a smaller size or the other format.'), true);
 				return;
 			}
 			const first = plan.frames[0], last = plan.frames[plan.frames.length - 1];
@@ -613,7 +762,8 @@ export class ExportPanel {
 				id: newId(), created: Date.now(), updated: Date.now(),
 				camera: this.v.cameraId, cameraName: this.v.info.name,
 				from: p.from, to: p.to, first, last, step: p.step, at: p.at,
-				codec: p.codec, config, width: p.w, height: p.h, fps: p.fps, bitrate: p.bitrate,
+				codec: p.codec, config, width: p.w, height: p.h, fps: p.fps,
+				rateMode: p.mode, bitrate: quality ? null : p.bitrate, qp: quality ? p.qp : null,
 				srcWidth: this.src ? this.src.w : p.w, srcHeight: this.src ? this.src.h : p.h,
 				total: plan.frames.length, imageBytes: plan.bytes,
 				status: 'paused', error: null, done: 0, segments: 0, bytes: 0, descs: [], elapsedMs: 0, missing: 0,
@@ -637,19 +787,26 @@ export class ExportPanel {
 
 	async refreshJobs() {
 		if (!this.list) return;
-		let jobs, est, elsewhere;
+		let jobs, est, elsewhere, images;
 		try {
-			[jobs, est, elsewhere] = await Promise.all([store.listJobs(), store.estimate(), runningElsewhere()]);
+			[jobs, est, elsewhere, images] = await Promise.all([store.listJobs(), store.estimate(), runningElsewhere(), store.imageTotals()]);
 		}
 		catch (e) {
 			this.storageText.textContent = 'Saved exports could not be read: ' + errorText(e);
+			console.error(this.storageText.textContent, e);
 			return;
 		}
 		const used = jobs.reduce((n, j) => n + (j.bytes || 0), 0);
-		this.storageText.textContent = jobs.length
-			? 'Exports use ' + formatBytes(used) + '.  This site uses ' + formatBytes(est.usage) + ' of browser storage' + (est.quota ? ', of ' + formatBytes(est.quota) + ' available.' : '.')
-			: 'None.  Exports are saved in this browser while they are made, so they can be paused and resumed (also after closing the page).';
-		this.clearBtn.hidden = !jobs.length;
+		const parts = [];
+		parts.push(jobs.length ? 'Exports use ' + formatBytes(used) + '.'
+			: 'None.  Exports are saved in this browser while they are made, so they can be paused and resumed (also after closing the page).');
+		if (images.count) parts.push('Kept images use ' + formatBytes(images.bytes) + ' (' + nf.format(images.count) + (images.count === 1 ? ' image).' : ' images).'));
+		if (jobs.length || images.count) parts.push('This site uses ' + formatBytes(est.usage) + ' of browser storage' + (est.quota ? ', of ' + formatBytes(est.quota) + ' available.' : '.'));
+		this.storageText.textContent = parts.join('  ');
+		this.hasImages = images.count > 0;
+		this.clearImagesBtn.hidden = !images.count;
+		this.clearBtn.hidden = !jobs.length && !images.count;
+		this.clearBtn.textContent = images.count ? 'Delete all saved exports and images' : 'Delete all saved exports';
 		this.rows.clear();
 		this.list.replaceChildren(...jobs.map(j => this.renderJob(j, elsewhere)));
 		this.showEstimate();
@@ -664,7 +821,7 @@ export class ExportPanel {
 		const btn = (text, onclick, cls) => el('button', { type: 'button', class: 'ex-btn small' + (cls ? ' ' + cls : ''), text, onclick });
 		let state = live.status;
 		if (state === 'running' && !mine) state = elsewhere.has(job.id) ? 'elsewhere' : 'interrupted';
-		const pct = live.total ? Math.floor(live.done * 100 / live.total) + '%' : '';
+		const pct = live.total ? Math.floor(live.done * 100 / live.total) + '%' + (live.bytes ? ' (' + formatBytes(live.bytes) + ' so far)' : '') : '';
 		if (state === 'running') buttons.append(btn('Pause', () => manager.runner?.pause()));
 		if (state === 'paused' || state === 'interrupted' || state === 'error') buttons.append(btn('Resume', () => this.resume(job.id), 'primary'));
 		if (state === 'done') buttons.append(btn('Download', () => downloadJob(job).catch(e => toast(errorText(e), true)), 'primary'));
@@ -679,7 +836,7 @@ export class ExportPanel {
 		}[state] || state;
 		bar.hidden = state === 'done';
 		const title = el('p', { class: 'ex-job-title' }, el('strong', { text: job.cameraName || job.camera }), ' ', formatDateTime(job.first) + ' – ' + formatDateTime(job.last));
-		const details = el('p', { class: 'ex-help', text: nf.format(job.total) + ' images (' + STEP_NAMES[job.step].toLowerCase() + ') · ' + (job.codec === 'hevc' ? 'H.265' : 'H.264') + ' ' + job.width + ' × ' + job.height + ' · ' + job.fps + ' fps · ' + (job.bitrate / 1e6) + ' Mbit/s' + (job.missing ? ' · ' + job.missing + ' missing images repeated the previous one' : '') });
+		const details = el('p', { class: 'ex-help', text: nf.format(job.total) + ' images (' + STEP_NAMES[job.step].toLowerCase() + ') · ' + (job.codec === 'hevc' ? 'H.265' : 'H.264') + ' ' + job.width + ' × ' + job.height + ' · ' + job.fps + ' fps · ' + (job.rateMode === 'quality' ? 'quality ' + job.qp : (job.bitrate / 1e6) + ' Mbit/s') + (job.missing ? ' · ' + job.missing + ' missing images repeated the previous one' : '') });
 		const li = el('li', { class: 'ex-job state-' + state }, title, details, bar, status, buttons);
 		this.rows.set(job.id, { bar, status });
 		if (mine) this.updateRunningRow();
@@ -695,7 +852,8 @@ export class ExportPanel {
 		row.bar.value = p.done;
 		const pct = p.total ? (p.done * 100 / p.total).toFixed(1) + '%' : '';
 		row.status.textContent = r.stopRequested && !r.failure ? 'Pausing at ' + pct + '…'
-			: pct + (p.rate ? ' · encoding ' + p.rate.toFixed(p.rate < 10 ? 1 : 0) + ' fps' : '') + (p.eta !== null ? ' · ' + formatDuration(p.eta) + ' left' : '');
+			: pct + (p.rate ? ' · encoding ' + p.rate.toFixed(p.rate < 10 ? 1 : 0) + ' fps' : '') + (p.eta !== null ? ' · ' + formatDuration(p.eta) + ' left' : '')
+				+ (r.job.done > 0 && r.job.bytes ? ' · file about ' + formatBytes(r.job.bytes * r.job.total / r.job.done) : '');
 	}
 
 	async resume(id) {
@@ -720,8 +878,15 @@ export class ExportPanel {
 		this.refreshJobs();
 	}
 
+	async clearImages() {
+		try { await store.clearImages(); }
+		catch (e) { toast(errorText(e), true); }
+		this.refreshJobs();
+		this.updateKept();
+	}
+
 	async clearAll() {
-		if (!confirm('Stop and delete all saved exports, including unfinished ones?  This cannot be undone.')) return;
+		if (!confirm('Stop and delete all saved exports, including unfinished ones' + (this.hasImages ? ', and the kept images' : '') + '?  This cannot be undone.')) return;
 		const r = manager.runner;
 		if (r) {
 			r.pause();
@@ -730,6 +895,7 @@ export class ExportPanel {
 		try { await store.clearAll(); }
 		catch (e) { toast(errorText(e), true); }
 		this.refreshJobs();
+		this.updateKept();
 	}
 
 	// ---------------------------------------------------------------- open / close
