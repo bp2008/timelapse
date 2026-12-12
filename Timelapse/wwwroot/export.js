@@ -825,6 +825,13 @@ export class ExportPanel {
 		if (state === 'running') buttons.append(btn('Pause', () => manager.runner?.pause()));
 		if (state === 'paused' || state === 'interrupted' || state === 'error') buttons.append(btn('Resume', () => this.resume(job.id), 'primary'));
 		if (state === 'done') buttons.append(btn('Download', () => downloadJob(job).catch(e => toast(errorText(e), true)), 'primary'));
+		const reuse = btn('Use settings', () => this.useSettings(job));
+		if (job.camera !== this.v.cameraId || !this.fromIn) {
+			reuse.disabled = true;
+			reuse.title = 'Open ' + (job.cameraName || job.camera) + ' to use these settings';
+		}
+		else reuse.title = 'Fill in the form above with this export’s settings, to change them and export again';
+		buttons.append(reuse);
 		if (state !== 'elsewhere') buttons.append(btn('Delete', () => this.deleteJob(job.id), 'danger'));
 		status.textContent = {
 			running: 'Starting…',
@@ -854,6 +861,31 @@ export class ExportPanel {
 		row.status.textContent = r.stopRequested && !r.failure ? 'Pausing at ' + pct + '…'
 			: pct + (p.rate ? ' · encoding ' + p.rate.toFixed(p.rate < 10 ? 1 : 0) + ' fps' : '') + (p.eta !== null ? ' · ' + formatDuration(p.eta) + ' left' : '')
 				+ (r.job.done > 0 && r.job.bytes ? ' · file about ' + formatBytes(r.job.bytes * r.job.total / r.job.done) : '');
+	}
+
+	/** Fills in the new-export form with a saved export's settings (of this camera), to change them and export again. */
+	useSettings(job) {
+		if (job.camera !== this.v.cameraId || !this.fromIn) return;
+		const set = (control, value) => { if (value != null) control.value = String(value); };
+		set(this.fromIn, tsToInput(job.from));
+		set(this.toIn, tsToInput(job.to));
+		set(this.stepSel, job.step);
+		if (job.at) { this.atIn.value = job.at.substr(0, 2) + ':' + job.at.substr(2, 2) + ':' + job.at.substr(4, 2); this.atEdited = job.step === 'day'; }
+		const hevc = this.codecSel.querySelector('option[value=hevc]');
+		this.codecSel.value = job.codec === 'hevc' && hevc.disabled ? 'avc' : job.codec;
+		const size = job.width + 'x' + job.height;
+		if (![...this.sizeSel.options].some(o => o.value === size)) this.sizeSel.append(el('option', { value: size, text: job.width + ' × ' + job.height }));
+		this.sizeSel.value = size;
+		set(this.fpsIn, job.fps);
+		this.modeSel.value = job.rateMode === 'quality' ? 'quality' : 'bitrate';
+		this.bitrateEdited = !!job.bitrate; // a constant-quality export: the bit rate goes back to the automatic one
+		if (job.bitrate) this.bitrateIn.value = String(job.bitrate / 1e6);
+		if (job.qp != null) this.qpIn.value = String(job.qp);
+		this.updateForm(true);
+		this.checkQuality();
+		this.dialog.scrollTo({ top: 0, behavior: 'smooth' });
+		this.fromIn.focus({ preventScroll: true });
+		if (job.codec === 'hevc' && hevc.disabled) toast('H.265 isn’t available in this browser, so H.264 is selected instead.', true);
 	}
 
 	async resume(id) {

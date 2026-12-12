@@ -65,6 +65,7 @@ The panel lists every saved export of every camera:
 
 - its range, images, format and status (running, paused, interrupted, running in another tab, failed, done);
 - **Resume**, **Pause**, **Download** and **Delete** buttons;
+- **Use settings**, which fills in the new-export form with that export's settings (range, images, format, size, frame rate, rate control), to change them and export again. It works for exports of the camera being viewed;
 - the storage the exports and kept images use, with the site's total browser storage use and quota;
 - **Delete kept images**;
 - **Delete all saved exports** (and kept images), which stops a running export and asks for confirmation first.
