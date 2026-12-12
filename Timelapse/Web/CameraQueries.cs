@@ -111,6 +111,71 @@ namespace Timelapse.Web
 			public List<string> Temps;
 		}
 
+		/// <summary>One page of a frame list for video export: see <see cref="GetExportFramesAsync"/>.</summary>
+		public sealed class ExportFrames
+		{
+			/// <summary>14-digit timestamps, ascending.</summary>
+			public List<string> Frames = new List<string>();
+			/// <summary>Approximate total size of the listed images in bytes.</summary>
+			public long Bytes;
+			/// <summary>Where the next page starts (a 14-digit timestamp to pass as the next "from"), or null if this was the last page.</summary>
+			public string Next;
+		}
+
+		/// <summary>A page holds at least one day, then stops before the day that would exceed either limit.</summary>
+		public const int ExportPageFrames = 20000, ExportPageDays = 400;
+
+		/// <summary>
+		/// Lists the frames from <paramref name="from"/> to <paramref name="to"/> (inclusive) that a video export shows: all of
+		/// them, or one per hour or day (see <see cref="FrameSelection"/>).  Long ranges are split into pages.
+		/// </summary>
+		public static async Task<ExportFrames> GetExportFramesAsync(CameraArchive a, DateTime from, DateTime to, string step, int atSeconds, CancellationToken ct)
+		{
+			ExportFrames r = new ExportFrames();
+			string fromTs = from.ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture), toTs = to.ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture);
+			DateOnly fromDay = DateOnly.FromDateTime(from), toDay = DateOnly.FromDateTime(to);
+			DateOnly[] days = a.Days;
+			int i = Array.BinarySearch(days, fromDay);
+			if (i < 0)
+				i = ~i;
+			int daysRead = 0;
+			List<string> hms = new List<string>();
+			List<long> spans = new List<long>();
+			for (; i < days.Length && days[i] <= toDay; i++)
+			{
+				if (daysRead > 0 && (r.Frames.Count >= ExportPageFrames || daysRead >= ExportPageDays))
+				{
+					r.Next = days[i].ToString("yyyyMMdd", CultureInfo.InvariantCulture) + "000000";
+					break;
+				}
+				daysRead++;
+				BundleIndex idx = await a.GetDayIndexAsync(days[i], ct).ConfigureAwait(false);
+				if (idx == null)
+					continue;
+				string prefix = days[i].ToString("yyyyMMdd", CultureInfo.InvariantCulture);
+				hms.Clear();
+				spans.Clear();
+				foreach (BundleIndex.Entry e in idx.Entries)
+				{
+					string ts = e.Timestamp;
+					if (ts == null || ts.Length != 14 || !ts.StartsWith(prefix, StringComparison.Ordinal)
+						|| string.CompareOrdinal(ts, fromTs) < 0 || string.CompareOrdinal(ts, toTs) > 0)
+						continue;
+					string t = ts.Substring(8, 6);
+					if (hms.Count > 0 && hms[^1] == t)
+						continue; // same time stored twice (e.g. with and without a temperature): the viewer shows the first
+					hms.Add(t);
+					spans.Add(e.Span);
+				}
+				foreach (int k in FrameSelection.Select(hms, step, atSeconds))
+				{
+					r.Frames.Add(prefix + hms[k]);
+					r.Bytes += spans[k];
+				}
+			}
+			return r;
+		}
+
 		/// <summary>Lists the frames of a day.  Returns an empty list if the day has no bundle.</summary>
 		public static async Task<DayFrames> GetDayFramesAsync(CameraArchive a, DateOnly day, CancellationToken ct)
 		{
@@ -145,6 +210,76 @@ namespace Timelapse.Web
 			if (anyTemp)
 				r.Temps = temps;
 			return r;
+		}
+	}
+
+	/// <summary>
+	/// Chooses the frames of one day that hourly or daily playback (or a video export) shows.  The same rules are in the
+	/// public viewer's script (viewer.js): keep them in step.
+	/// </summary>
+	public static class FrameSelection
+	{
+		/// <summary>Every frame.</summary>
+		public const string All = "all";
+		/// <summary>One frame per clock hour: the one nearest to the target's minutes and seconds past the hour.</summary>
+		public const string Hour = "hour";
+		/// <summary>One frame per calendar day: the one nearest to the target time of day.</summary>
+		public const string Day = "day";
+
+		public static bool IsValidStep(string step) => step == All || step == Hour || step == Day;
+
+		/// <summary>
+		/// Indices of the chosen frames.  <paramref name="hms"/>: the day's times ("HHmmss"), ascending.
+		/// <paramref name="atSeconds"/>: the target time as seconds since midnight (for hourly, only its minutes and seconds
+		/// count).  Of two frames equally near the target, the earlier one is chosen.
+		/// </summary>
+		public static List<int> Select(IReadOnlyList<string> hms, string step, int atSeconds)
+		{
+			List<int> r = new List<int>();
+			if (hms.Count == 0)
+				return r;
+			if (step == Day)
+			{
+				r.Add(Nearest(hms, 0, hms.Count, atSeconds));
+				return r;
+			}
+			if (step == Hour)
+			{
+				int offset = ((atSeconds % 3600) + 3600) % 3600;
+				for (int j = 0; j < hms.Count;)
+				{
+					int k = j;
+					while (k < hms.Count && string.CompareOrdinal(hms[k], 0, hms[j], 0, 2) == 0)
+						k++;
+					r.Add(Nearest(hms, j, k, int.Parse(hms[j].AsSpan(0, 2), CultureInfo.InvariantCulture) * 3600 + offset));
+					j = k;
+				}
+				return r;
+			}
+			for (int j = 0; j < hms.Count; j++)
+				r.Add(j);
+			return r;
+		}
+
+		private static int Nearest(IReadOnlyList<string> hms, int start, int end, int target)
+		{
+			int best = start, bestDiff = int.MaxValue;
+			for (int k = start; k < end; k++)
+			{
+				int diff = Math.Abs(SecondsOf(hms[k]) - target);
+				if (diff < bestDiff)
+				{
+					best = k;
+					bestDiff = diff;
+				}
+			}
+			return best;
+		}
+
+		/// <summary>Seconds since midnight of "HHmmss".</summary>
+		public static int SecondsOf(string hms)
+		{
+			return int.Parse(hms.AsSpan(0, 2), CultureInfo.InvariantCulture) * 3600 + int.Parse(hms.AsSpan(2, 2), CultureInfo.InvariantCulture) * 60 + int.Parse(hms.AsSpan(4, 2), CultureInfo.InvariantCulture);
 		}
 	}
 }

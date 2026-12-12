@@ -1038,6 +1038,10 @@ function renderSite(main) {
 	const origin = bindText(el('input', { value: s.publicOrigin || '', maxlength: '200', spellcheck: false, autocapitalize: 'none', class: 'mono', placeholder: 'e.g. https://timelapse.example.com' }), 'publicOrigin');
 	const cf = el('input', { type: 'checkbox', checked: s.useCfConnectingIp });
 	cf.addEventListener('change', () => { s.useCfConnectingIp = cf.checked; markDirty(); });
+	s.exportAllowedIpRanges ??= [];
+	const exporters = el('textarea', { rows: '3', spellcheck: false, class: 'mono', placeholder: 'e.g. 192.168.1.0/24' });
+	exporters.value = s.exportAllowedIpRanges.join('\n');
+	exporters.addEventListener('input', () => { s.exportAllowedIpRanges = lines(exporters.value); markDirty(); });
 
 	const sv = settings.server, st = settings.storage;
 	const kv = el('dl', { class: 'kv' });
@@ -1065,6 +1069,8 @@ function renderSite(main) {
 		el('section', { class: 'card' }, el('h2', { text: 'Reverse proxies' }),
 			field('Trusted proxy addresses', proxies, 'Only connections from these addresses may supply the client address in X-Forwarded-For (read right to left, skipping trusted proxies).  Put WebProxy or cloudflared here.  One address or range per line.'),
 			checkField('Use the CF-Connecting-IP header from trusted proxies', cf, 'Enable when Cloudflare (e.g. a Cloudflare Tunnel) is in front of Timelapse.')),
+		el('section', { class: 'card' }, el('h2', { text: 'Video export' }),
+			field('Allowed client addresses', exporters, 'Visitors from these addresses get an Export video button in the camera viewer, for the cameras they can see.  Their browser downloads every image in the chosen range and encodes the video itself, so each export costs this server as much bandwidth and disk reading as playing the whole range.  Empty = no one.  One address or range per line (0.0.0.0/0 and ::/0 = everyone).  The client address is judged as for cameras: see /testip on the public site.')),
 		el('section', { class: 'card' }, el('h2', { text: 'Server and storage' }),
 			el('p', { class: 'help', text: 'These settings can only be changed by editing ' + settings.settingsFile + ' on the server, then restarting the service.  This keeps network, TLS and file system configuration out of reach of the web interface.' }),
 			kv));

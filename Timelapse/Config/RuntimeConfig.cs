@@ -26,6 +26,8 @@ namespace Timelapse.Config
 		public readonly IpAllowList TrustedProxies;
 		/// <summary>Clients allowed to reach the admin console.</summary>
 		public readonly IpAllowList AdminAllowed;
+		/// <summary>Clients allowed to export videos on the public site.</summary>
+		public readonly IpAllowList ExportAllowed;
 		/// <summary>Absolute path of the image archive root, with a trailing separator.</summary>
 		public readonly string ArchiveRoot;
 		/// <summary>Absolute path of the image dump root, with a trailing separator.</summary>
@@ -36,6 +38,7 @@ namespace Timelapse.Config
 			Settings = s;
 			TrustedProxies = IpAllowList.Parse(s.Site.TrustedProxies);
 			AdminAllowed = IpAllowList.Parse(s.Server.AdminAllowedIpRanges);
+			ExportAllowed = IpAllowList.Parse(s.Site.ExportAllowedIpRanges);
 			ArchiveRoot = WithSeparator(string.IsNullOrWhiteSpace(s.Storage.ImageArchivePath) ? AppPaths.DefaultImageArchiveDir : s.Storage.ImageArchivePath);
 			DumpRoot = WithSeparator(string.IsNullOrWhiteSpace(s.Storage.ImageDumpRoot) ? AppPaths.DefaultImageDumpRoot : s.Storage.ImageDumpRoot);
 			List<CameraRuntime> cams = new List<CameraRuntime>();

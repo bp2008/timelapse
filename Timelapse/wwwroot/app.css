@@ -287,6 +287,56 @@ dialog.help h2 { margin: 0 0 12px; font-size: 1.1rem; }
 .keys th { text-align: left; padding: 5px 18px 5px 0; white-space: nowrap; font-weight: 600; color: var(--accent); vertical-align: top; }
 .keys td { padding: 5px 0; color: #cfd5dc; }
 
+/* ------------------------------------------------------------------ video export */
+.export-btn { position: relative; }
+.export-btn.has-unfinished::after { content: ""; position: absolute; top: 8px; right: 8px; width: 8px; height: 8px; border-radius: 50%; background: var(--warn); box-shadow: 0 0 0 2px #000; }
+dialog.export-panel {
+	position: absolute; z-index: 6; inset: calc(64px + var(--safe-top)) calc(12px + var(--safe-right)) auto auto; margin: 0;
+	width: min(430px, calc(100vw - 24px)); max-height: calc(100% - 64px - 150px - var(--safe-top) - var(--safe-bottom)); overflow: auto;
+	padding: 16px 18px 18px; border: 1px solid var(--border); border-radius: 14px; background: var(--panel); color: var(--text);
+	box-shadow: 0 18px 50px rgba(0, 0, 0, .6); user-select: text; -webkit-user-select: text; overscroll-behavior: contain;
+}
+dialog.export-panel h2 { margin: 0 40px 10px 0; font-size: 1.1rem; }
+.export-panel .dialog-close { top: 8px; right: 8px; }
+.ex-section + .ex-section { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border); }
+.ex-section h3 { margin: 0 0 10px; font-size: .95rem; color: var(--muted); font-weight: 650; text-transform: uppercase; letter-spacing: .05em; }
+.ex-field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; min-width: 0; flex: 1 1 0; }
+.ex-label { font-size: .85rem; color: var(--muted); }
+.ex-row { display: flex; align-items: flex-end; gap: 8px; }
+.ex-row .ex-btn { margin-bottom: 10px; }
+.ex-cols { display: flex; gap: 10px; }
+.export-panel input, .export-panel select {
+	height: 36px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--border); background: #0f1318; color: var(--text);
+	font: inherit; font-variant-numeric: tabular-nums; min-width: 0; width: 100%;
+}
+.export-panel input:focus-visible, .export-panel select:focus-visible { outline: 2px solid var(--accent); outline-offset: 0; }
+.ex-help { margin: 0 0 8px; font-size: .85rem; color: var(--muted); }
+.ex-error { margin: 0; color: var(--warn); }
+.ex-estimate { margin: 4px 0 12px; padding: 9px 12px; border-radius: 8px; background: rgba(255, 255, 255, .05); font-size: .9rem; font-variant-numeric: tabular-nums; }
+.ex-estimate p { margin: 0; }
+.ex-estimate p + p { margin-top: 3px; color: var(--muted); }
+.ex-btn {
+	height: 36px; padding: 0 14px; border-radius: 9px; border: 1px solid var(--border); background: rgba(255, 255, 255, .07);
+	cursor: pointer; font-weight: 550; white-space: nowrap; flex: none;
+}
+.ex-btn:hover:not(:disabled) { background: rgba(255, 255, 255, .13); }
+.ex-btn:disabled { opacity: .45; cursor: default; }
+.ex-btn.small { height: 32px; padding: 0 11px; font-size: .88rem; }
+.ex-btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+.ex-btn.primary:hover:not(:disabled) { background: #7cbcff; }
+.ex-btn.danger { color: #ff8a8d; }
+.ex-btn.danger:hover:not(:disabled) { background: rgba(255, 90, 95, .16); }
+.ex-section > .ex-btn.primary { width: 100%; }
+.ex-list { list-style: none; margin: 0 0 12px; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.ex-job { padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border); background: rgba(255, 255, 255, .03); }
+.ex-job p { margin: 0 0 4px; }
+.ex-job-title { font-size: .92rem; }
+.ex-job progress { width: 100%; height: 8px; margin: 4px 0; accent-color: var(--accent); }
+.ex-status { font-size: .88rem; font-variant-numeric: tabular-nums; }
+.ex-job.state-error .ex-status { color: #ff8a8d; }
+.ex-job.state-done .ex-status { color: #7ee2a8; }
+.ex-buttons { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+
 /* ------------------------------------------------------------------ small screens */
 
 @media (max-width: 720px) {
@@ -307,6 +357,7 @@ dialog.help h2 { margin: 0 0 12px; font-size: 1.1rem; }
 	.transport .iconbtn:not(.play) { width: 40px; height: 44px; }
 	.iconbtn.play { width: 50px; height: 50px; margin: 0 4px; }
 	.speed { height: 34px; padding: 0 6px; }
+	dialog.export-panel { inset: calc(10px + var(--safe-top)) calc(8px + var(--safe-right)) auto calc(8px + var(--safe-left)); width: auto; max-height: calc(100% - 20px - 190px - var(--safe-top) - var(--safe-bottom)); }
 }
 /* Phones: the speed and image selectors share a row with the buttons on the right; the transport buttons get their own. */
 @media (max-width: 560px) {

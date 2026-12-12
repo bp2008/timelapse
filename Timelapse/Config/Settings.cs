@@ -87,6 +87,11 @@ namespace Timelapse.Config
 		/// used for links in the admin console.  Empty = the host name the admin console was opened with, and the public HTTPS port.
 		/// </summary>
 		public string PublicOrigin { get; set; } = "";
+		/// <summary>
+		/// Clients allowed to export videos in the camera viewer.  Their browser downloads every image in the chosen range and
+		/// encodes the video itself, which costs this server bandwidth and disk reads.  Empty = no one.
+		/// </summary>
+		public List<string> ExportAllowedIpRanges { get; set; } = new List<string>();
 	}
 
 	/// <summary>

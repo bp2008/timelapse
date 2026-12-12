@@ -328,7 +328,7 @@ namespace Timelapse.Web
 				string cc = cam.IsRestricted ? "private, no-cache" : "no-cache";
 				if (seg.Length == 3)
 				{
-					await CameraInfoAsync(p, cam, ct).ConfigureAwait(false);
+					await CameraInfoAsync(p, cam, rc.ExportAllowed.Contains(client), ct).ConfigureAwait(false);
 					p.Response.Headers["Cache-Control"] = "private, no-cache";
 					return;
 				}
@@ -337,6 +337,19 @@ namespace Timelapse.Web
 				{
 					WebCommon.JsonError(p, "503 Service Unavailable", "The archive is still being scanned.  Try again shortly.");
 					p.Response.Headers["Retry-After"] = "5";
+					return;
+				}
+				if (seg.Length == 4 && seg[3] == "frames")
+				{
+					// Only for video export, which is limited to the clients the admin chose: it lists whole ranges at once, and
+					// each export then downloads every listed image.
+					if (!rc.ExportAllowed.Contains(client))
+					{
+						WebCommon.JsonError(p, "404 Not Found", "Not found");
+						return;
+					}
+					await ExportFramesAsync(p, a, ct).ConfigureAwait(false);
+					p.Response.Headers["Cache-Control"] = "private, no-cache";
 					return;
 				}
 				if (seg.Length == 4 && seg[3] == "days")
@@ -370,6 +383,31 @@ namespace Timelapse.Web
 				}
 			}
 			WebCommon.JsonError(p, "404 Not Found", "Not found");
+		}
+
+		/// <summary>
+		/// /api/cameras/{id}/frames?from=yyyyMMddHHmmss&amp;to=yyyyMMddHHmmss&amp;step=all|hour|day&amp;at=HHmmss: the frames a video
+		/// export shows, in pages (pass the response's "next" as the next request's "from").  "at" is the target time for hourly
+		/// and daily steps (default: the time of "from").
+		/// </summary>
+		private static async Task ExportFramesAsync(HttpProcessor p, CameraArchive a, CancellationToken ct)
+		{
+			string step = p.Request.GetParam("step");
+			string at = p.Request.GetParam("at");
+			if (string.IsNullOrEmpty(step))
+				step = FrameSelection.All;
+			if (string.IsNullOrEmpty(at))
+				at = null;
+			if (!BundleKey.TryParseTimestamp(p.Request.GetParam("from"), out DateTime from) || !BundleKey.TryParseTimestamp(p.Request.GetParam("to"), out DateTime to)
+				|| to < from || !FrameSelection.IsValidStep(step)
+				|| (at != null && !(at.Length == 6 && at.All(char.IsAsciiDigit) && BundleKey.TryParseTimestamp("20000101" + at, out _))))
+			{
+				WebCommon.JsonError(p, "400 Bad Request", "Invalid range.");
+				return;
+			}
+			int atSeconds = at != null ? FrameSelection.SecondsOf(at) : (int)from.TimeOfDay.TotalSeconds;
+			CameraQueries.ExportFrames f = await CameraQueries.GetExportFramesAsync(a, from, to, step, atSeconds, ct).ConfigureAwait(false);
+			WebCommon.Json(p, new { frames = f.Frames, bytes = f.Bytes, next = f.Next });
 		}
 
 		private static string FormatDay(DateOnly? d)
@@ -409,7 +447,7 @@ namespace Timelapse.Web
 			p.Response.Headers["Cache-Control"] = "private, no-cache";
 		}
 
-		private async Task CameraInfoAsync(HttpProcessor p, CameraRuntime cam, CancellationToken ct)
+		private async Task CameraInfoAsync(HttpProcessor p, CameraRuntime cam, bool canExport, CancellationToken ct)
 		{
 			CameraArchive a = await queries.GetArchiveAsync(cam, ct).ConfigureAwait(false);
 			CameraQueries.LatestInfo l = await queries.GetLatestAsync(cam, ct).ConfigureAwait(false);
@@ -430,6 +468,7 @@ namespace Timelapse.Web
 				firstDay = days.Length > 0 ? BundleKey.FormatDay(days[0]) : null,
 				lastDay = days.Length > 0 ? BundleKey.FormatDay(days[^1]) : null,
 				scanning = a == null,
+				export = canExport,
 				serverTime = WebCommon.ToUnixMs(DateTime.UtcNow),
 			});
 		}

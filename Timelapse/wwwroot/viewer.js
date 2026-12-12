@@ -171,6 +171,7 @@ class Viewer {
 		this.nameEl.textContent = this.info.name;
 		this.siteTitle = this.info.title || '';
 		this.restrictedEl.hidden = !this.info.restricted;
+		if (this.info.export) this.enableExport();
 		getJSON('/api/cameras/' + this.cameraId + '/days').then(d => { this.calendar.setMonths(d.months); this.yearView.refresh(); }).catch(() => { });
 
 		const t = new URLSearchParams(location.search).get('t');
@@ -247,10 +248,12 @@ class Viewer {
 		this.fsBtn = iconButton('fullscreen', 'Full screen (F)', () => this.toggleFullscreen());
 		if (!document.fullscreenEnabled) this.fsBtn.hidden = true;
 		const helpBtn = iconButton('help', 'Keyboard shortcuts (?)', () => this.showHelp(), 'hide-narrow');
+		this.exportBtn = iconButton('film', 'Export video (E)', () => this.toggleExport(), 'export-btn');
+		this.exportBtn.hidden = true;
 
 		const transport = el('div', { class: 'transport' }, this.prevDayBtn, this.prevBtn, this.playBtn, this.nextBtn, this.nextDayBtn);
 		const left = el('div', { class: 'ctl-left' }, this.speedSel, this.stepSel);
-		const right = el('div', { class: 'ctl-right' }, this.zoomBtn, this.downloadLink, this.fsBtn, helpBtn);
+		const right = el('div', { class: 'ctl-right' }, this.zoomBtn, this.downloadLink, this.exportBtn, this.fsBtn, helpBtn);
 		this.controls = el('footer', { class: 'controls' }, this.timeline.element, el('div', { class: 'ctl-row' }, left, transport, right));
 
 		this.viewer = el('div', { class: 'viewer' }, this.stage, this.spinner, this.message, this.topbar, this.controls);
@@ -730,6 +733,42 @@ class Viewer {
 		this.updateLiveBadge();
 	}
 
+	// ---------------------------------------------------------------- video export
+
+	/** Shows the export button (export is only offered to the networks the admin allowed), marking unfinished exports. */
+	async enableExport() {
+		this.exportBtn.hidden = false;
+		try {
+			const ex = await import('./export.js');
+			const n = await ex.unfinishedCount();
+			this.exportBtn.classList.toggle('has-unfinished', n > 0);
+			if (n > 0) {
+				this.exportBtn.title = 'Export video (E): ' + n + (n === 1 ? ' unfinished export' : ' unfinished exports');
+				this.exportBtn.setAttribute('aria-label', this.exportBtn.title);
+			}
+		}
+		catch { /* the panel reports problems when opened */ }
+	}
+
+	async toggleExport() {
+		if (this.exportBtn.hidden) return;
+		if (!this.exportPanel) {
+			let ex;
+			try { ex = await import('./export.js'); }
+			catch (e) { toast('Video export could not be loaded: ' + e.message, true); return; }
+			this.exportPanel ??= new ex.ExportPanel({
+				cameraId: this.cameraId,
+				info: this.info,
+				element: this.viewer,
+				currentTs: () => this.cur ? this.tsOf(this.cur) : null,
+				sourceSize: () => this.shownImg && this.shownImg.naturalWidth ? { w: this.shownImg.naturalWidth, h: this.shownImg.naturalHeight } : null,
+				onExportClosed: () => this.exportBtn.focus(),
+			});
+		}
+		this.pause();
+		this.exportPanel.toggle();
+	}
+
 	// ---------------------------------------------------------------- chrome
 
 	toggleCalendar() {
@@ -780,6 +819,7 @@ class Viewer {
 				['Y', 'Whole-year calendar'],
 				['+ − 0', 'Zoom in / out / reset'],
 				['F', 'Full screen'],
+				['E', 'Export video (where allowed)'],
 				['Wheel, drag, pinch', 'Zoom and pan the image'],
 				['Double-click / double-tap', 'Zoom in / reset'],
 				['Swipe', 'Previous / next image (when not zoomed)'],
@@ -822,6 +862,7 @@ class Viewer {
 			case 'c': case 'C': case 'd': this.toggleCalendar(); break;
 			case 'y': case 'Y': this.openYearView(); break;
 			case 'f': case 'F': this.toggleFullscreen(); break;
+			case 'e': case 'E': this.toggleExport(); break;
 			case '+': case '=': this.zp.zoomCenter(1.5); break;
 			case '-': case '_': this.zp.zoomCenter(1 / 1.5); break;
 			case '0': this.zp.reset(); break;

@@ -291,6 +291,7 @@ namespace Timelapse.Config
 			s.Site.Title = (s.Site.Title ?? "").Trim();
 			s.Site.Heading = (s.Site.Heading ?? "").Trim();
 			s.Site.TrustedProxies = CleanList(s.Site.TrustedProxies);
+			s.Site.ExportAllowedIpRanges = CleanList(s.Site.ExportAllowedIpRanges);
 			s.Site.PublicOrigin = NormalizeOrigin(s.Site.PublicOrigin);
 			s.Admin.Username = string.IsNullOrWhiteSpace(s.Admin.Username) ? "admin" : s.Admin.Username.Trim();
 			s.Admin.PasswordHash ??= "";
@@ -371,6 +372,9 @@ namespace Timelapse.Config
 			IpAllowList.Parse(s.Site.TrustedProxies, out List<string> badProxies);
 			foreach (string b in badProxies)
 				e.Add("Trusted proxies: \"" + b + "\" is not a valid address, subnet or range.");
+			IpAllowList.Parse(s.Site.ExportAllowedIpRanges, out List<string> badExport);
+			foreach (string b in badExport)
+				e.Add("Video export: \"" + b + "\" is not a valid address, subnet or range.");
 
 			if (s.Admin.Username.Length > 64 || s.Admin.Username.Any(char.IsControl))
 				e.Add("Admin username must be at most 64 characters with no control characters.");
