@@ -606,8 +606,8 @@ function renderCameraEditor(box, c, onDelete, onChange) {
 	} });
 	const preview = c.id && !isNew ? el('a', { href: '/img/' + encodeURIComponent(c.id) + '/latest.jpg', target: '_blank', rel: 'noopener', text: 'Open newest image' }) : null;
 
-	// The camera list's colors and icons, repeated next to the settings they come from.  Each icon is shown dimmed while its
-	// condition is off, so its meaning can be learned here; the editor's left edge has the list's stripe color.
+	// The camera list's colors and icons, repeated next to the settings they come from (always in full color, so their meaning
+	// can be learned here); the editor's left edge has the list's stripe color and its header the camera's current icons.
 	const headFlags = el('span', { class: 'flags' });
 	const title = el('h2', { text: c.name || 'Camera' });
 	const visibleField = checkField('Visible on the public site', visible, 'Hidden cameras get a 404 everywhere, but still archive uploads.');
@@ -618,12 +618,11 @@ function renderCameraEditor(box, c, onDelete, onChange) {
 		const ico = svgIcon(name, label);
 		ico.classList.add('marker');
 		f.querySelector('label').append(ico);
-		return ico;
 	};
-	const hiddenIco = marker(visibleField, 'hidden', 'In the camera list, this icon and a grey stripe mean the camera is hidden');
-	const unlistedIco = marker(listedField, 'unlisted', 'In the camera list, this icon and an amber stripe mean the camera is unlisted');
-	const lockIco = marker(ipsField, 'lock', 'In the camera list, this icon means the camera has an IP allow list');
-	const staleIco = marker(staleField, 'stale', 'In the camera list, this icon means the camera is stale: its newest image is older than this');
+	marker(visibleField, 'hidden', 'In the camera list, this icon and a grey stripe mean the camera is hidden');
+	marker(listedField, 'unlisted', 'In the camera list, this icon and an amber stripe mean the camera is unlisted');
+	marker(ipsField, 'lock', 'In the camera list, this icon means the camera has an IP allow list');
+	marker(staleField, 'stale', 'In the camera list, this icon means the camera is stale: its newest image is older than this');
 	const swatch = el('span', { class: 'swatch' });
 	const stateText = el('span');
 	const stateNote = el('p', { class: 'state-note' }, swatch, stateText);
@@ -633,10 +632,6 @@ function renderCameraEditor(box, c, onDelete, onChange) {
 		const stale = staleLabel(c);
 		box.classList.remove('state-public', 'state-unlisted', 'state-hidden');
 		box.classList.add('state-' + st);
-		hiddenIco.classList.toggle('off', st !== 'hidden');
-		unlistedIco.classList.toggle('off', st !== 'unlisted');
-		lockIco.classList.toggle('off', !c.allowedIpRanges.length);
-		staleIco.classList.toggle('off', !stale);
 		stateNote.className = 'state-note state-' + st;
 		stateText.textContent = 'Camera list: ' + STATE_NAMES[st] + ' (' + { public: 'green', unlisted: 'amber', hidden: 'grey' }[st] + ' stripe).  ' + STATE_LABELS[st] + '.';
 		staleNote.textContent = stale ? stale + '.  Uses the saved setting.' : '';
