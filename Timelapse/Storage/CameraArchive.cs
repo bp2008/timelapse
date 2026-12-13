@@ -17,6 +17,9 @@ namespace Timelapse.Storage
 	/// <para>The list is saved to a cache file in the data folder, so after a restart the archive does not have to be walked
 	/// again.  Periodic rescans only look at recent months (ingested images are added as they arrive); a full rescan happens
 	/// when there is no usable cache file or when caches are cleared (after files were changed outside Timelapse).</para>
+	/// <para>While the image archive can't be read (an offline network share or disk, see <see cref="ArchiveAvailability"/>),
+	/// the day list never loses days: scans are skipped (a skipped full scan runs once the archive is back) and bundles that
+	/// can't be found are not forgotten.</para>
 	/// </summary>
 	public sealed class CameraArchive
 	{
@@ -39,13 +42,26 @@ namespace Timelapse.Storage
 		private readonly TaskCompletionSource firstScan = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 		/// <summary>Completes when the first scan has finished (successfully or not).</summary>
 		public Task FirstScan => firstScan.Task;
+		/// <summary>Whether the image archive folder can be read (shared by the cameras of one archive).</summary>
+		public readonly ArchiveAvailability Availability;
+		/// <summary>True when a full scan was skipped because the archive couldn't be read: the next scan is a full one.</summary>
+		private volatile bool fullScanPending;
+		/// <summary>The newest image last found, shown while the archive can't be read.</summary>
+		private volatile LatestImage lastLatest;
 
-		public CameraArchive(string cameraId, string dir, BundleStore store, string cacheFile = null)
+		private sealed class LatestImage
+		{
+			public DateOnly Day;
+			public BundleIndex.Entry Entry;
+		}
+
+		public CameraArchive(string cameraId, string dir, BundleStore store, string cacheFile = null, ArchiveAvailability availability = null)
 		{
 			CameraId = cameraId;
 			Dir = dir;
 			this.store = store;
 			this.cacheFile = cacheFile;
+			Availability = availability ?? ArchiveAvailability.ForCameraDir(dir);
 		}
 
 		/// <summary>Path of the bundle for a day.</summary>
@@ -94,24 +110,38 @@ namespace Timelapse.Storage
 
 		/// <summary>
 		/// Rescans the camera folder and updates the day list (and its cache file).  A full scan walks every year and month;
-		/// otherwise only the months around today are listed and the rest of the list is kept.
+		/// otherwise only the months around today are listed and the rest of the list is kept.  Nothing changes while the
+		/// archive can't be read; a full scan skipped for that reason is done by the next scan instead.
 		/// </summary>
 		public async Task ScanAsync(bool full, CancellationToken ct = default)
 		{
 			await scanLock.WaitAsync(ct).ConfigureAwait(false);
 			try
 			{
+				full |= fullScanPending;
+				if (!Availability.IsAvailable(true))
+				{
+					if (full)
+						fullScanPending = true;
+					Availability.NoteHeldBack((full ? "full" : "recent months") + " rescan of camera " + CameraId);
+					return;
+				}
 				if (full)
 				{
 					DateOnly[] found = await Task.Run(() => ScanDisk(null, ct), ct).ConfigureAwait(false);
+					if (!StillAvailable(true))
+						return;
 					lock (daysLock)
 						days = found;
 					LoadedFromCache = false;
+					fullScanPending = false;
 				}
 				else
 				{
 					List<(int y, int m)> months = RecentMonths(DateTime.UtcNow);
 					DateOnly[] found = await Task.Run(() => ScanDisk(months, ct), ct).ConfigureAwait(false);
+					if (!StillAvailable(false))
+						return;
 					lock (daysLock)
 					{
 						// Days already known outside the rescanned months are kept; inside them, the disk is authoritative.
@@ -131,17 +161,35 @@ namespace Timelapse.Storage
 			}
 		}
 
+		/// <summary>
+		/// After a scan: false if the archive became unreadable meanwhile (folders that vanished mid-scan would look empty), in
+		/// which case the result must be discarded.
+		/// </summary>
+		private bool StillAvailable(bool full)
+		{
+			if (Availability.IsAvailable(true))
+				return true;
+			if (full)
+				fullScanPending = true;
+			Availability.NoteHeldBack("the result of a rescan of camera " + CameraId);
+			return false;
+		}
+
 		/// <summary>True while <see cref="RebuildAsync"/> is running.</summary>
 		public bool Rebuilding => rebuilding > 0;
 		private int rebuilding;
 
-		/// <summary>Deletes the cache file and walks the whole camera folder again.</summary>
+		/// <summary>
+		/// Deletes the cache file and walks the whole camera folder again.  While the archive can't be read, the cache file is
+		/// kept and the walk happens once it is back.
+		/// </summary>
 		public async Task RebuildAsync(CancellationToken ct = default)
 		{
 			Interlocked.Increment(ref rebuilding);
 			try
 			{
-				DeleteCacheFile();
+				if (Availability.IsAvailable(true))
+					DeleteCacheFile();
 				await ScanAsync(true, ct).ConfigureAwait(false);
 			}
 			finally
@@ -298,7 +346,25 @@ namespace Timelapse.Storage
 			WriteCacheFile();
 		}
 
-		/// <summary>Removes a day whose bundle turned out to be missing (e.g. deleted outside Timelapse).</summary>
+		/// <summary>
+		/// Called when a day's bundle could not be found: forgets the day if the bundle was really removed (e.g. deleted outside
+		/// Timelapse), which is only believed while the archive and the camera's folder can be read and the file is still
+		/// absent.  Returns true if the day was forgotten.
+		/// </summary>
+		public bool ForgetIfMissing(DateOnly day)
+		{
+			if (!Availability.IsAvailable(true) || !Directory.Exists(Dir))
+			{
+				Availability.NoteHeldBack("the day " + day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + " of camera " + CameraId);
+				return false;
+			}
+			if (File.Exists(BundlePath(day)))
+				return false;
+			ForgetDay(day);
+			return true;
+		}
+
+		/// <summary>Removes a day from the list (see <see cref="ForgetIfMissing"/>).</summary>
 		public void ForgetDay(DateOnly day)
 		{
 			lock (daysLock)
@@ -345,10 +411,13 @@ namespace Timelapse.Storage
 
 		/// <summary>
 		/// Finds the newest image.  Looks back through at most <paramref name="maxDaysToSearch"/> days with bundles (skipping empty
-		/// bundles).  Returns (null, null) if none found.
+		/// bundles).  Returns (null, null) if none found.  While the archive can't be read, returns the newest image found
+		/// before.
 		/// </summary>
 		public async Task<(DateOnly? day, BundleIndex.Entry entry)> GetLatestAsync(int maxDaysToSearch = 10, CancellationToken ct = default)
 		{
+			if (!Availability.IsAvailable())
+				return LastLatest();
 			DateOnly[] d = days;
 			for (int i = d.Length - 1, n = 0; i >= 0 && n < maxDaysToSearch; i--, n++)
 			{
@@ -360,18 +429,28 @@ namespace Timelapse.Storage
 				catch (IOException ex)
 				{
 					Logger.Debug(ex, "Reading latest image of camera " + CameraId);
-					return (null, null);
+					return LastLatest();
 				}
 				if (idx == null)
 				{
-					ForgetDay(d[i]);
+					if (!ForgetIfMissing(d[i]))
+						return LastLatest(); // unreachable rather than deleted
 					continue;
 				}
 				BundleIndex.Entry last = idx.Last;
 				if (last != null)
+				{
+					lastLatest = new LatestImage() { Day = d[i], Entry = last };
 					return (d[i], last);
+				}
 			}
 			return (null, null);
+		}
+
+		private (DateOnly? day, BundleIndex.Entry entry) LastLatest()
+		{
+			LatestImage l = lastLatest;
+			return l != null && HasDay(l.Day) ? (l.Day, l.Entry) : (null, null);
 		}
 
 		/// <summary>Finds the image with the given 14-digit timestamp.  Returns null if not found.</summary>
@@ -385,7 +464,7 @@ namespace Timelapse.Storage
 			string path = BundlePath(day);
 			BundleIndex idx = await store.GetIndexAsync(path, ct).ConfigureAwait(false);
 			if (idx == null)
-				ForgetDay(day);
+				ForgetIfMissing(day);
 			BundleIndex.Entry e = idx?.FindByTimestamp(timestamp);
 			return e == null ? (null, null) : (path, e);
 		}
@@ -396,9 +475,15 @@ namespace Timelapse.Storage
 			return store.GetItemAsync(path, entry, ct);
 		}
 
-		/// <summary>Appends images to a day's bundle.  Returns names that were skipped because they already existed.</summary>
+		/// <summary>
+		/// Appends images to a day's bundle.  Returns names that were skipped because they already existed.  Throws an
+		/// <see cref="IOException"/> if the archive folder is missing and must not be created (see
+		/// <see cref="ArchiveAvailability.MayCreateRoot"/>).
+		/// </summary>
 		public Task<List<string>> AppendAsync(string path, IReadOnlyList<KeyValuePair<string, byte[]>> items, CancellationToken ct = default)
 		{
+			if (!Availability.CanWrite())
+				throw new DirectoryNotFoundException("The image archive folder " + Availability.Root + " is unavailable.");
 			return store.AppendAsync(path, items, ct);
 		}
 

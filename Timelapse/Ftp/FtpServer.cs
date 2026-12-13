@@ -44,6 +44,11 @@ namespace Timelapse.Ftp
 		public readonly FtpLog Log;
 		public readonly FtpLockout Lockout;
 		internal readonly Ingestor Ingestor;
+		/// <summary>Staging files being archived by a session right now (housekeeping leaves them alone).</summary>
+		internal readonly ConcurrentDictionary<string, byte> Archiving = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
+		/// <summary>Staging images at least this old that are still there were not archived (see <see cref="RecoverStagedImagesAsync"/>).</summary>
+		private static readonly TimeSpan StagedImageAge = TimeSpan.FromMinutes(2);
+		private int recovering;
 		private readonly ICertificateSelector certificates;
 		private readonly object sync = new object();
 		private readonly ConcurrentDictionary<long, FtpSession> sessions = new ConcurrentDictionary<long, FtpSession>();
@@ -83,7 +88,7 @@ namespace Timelapse.Ftp
 		public void Start()
 		{
 			ApplySettings(SettingsStore.Current);
-			housekeeping = new Timer(_ => Housekeeping(), null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(10));
+			housekeeping = new Timer(_ => Housekeeping(), null, TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(2));
 		}
 
 		/// <summary>Stops listening, closes every session, and flushes the log.</summary>
@@ -416,6 +421,7 @@ namespace Timelapse.Ftp
 			try
 			{
 				Lockout.Prune();
+				_ = RecoverStagedImagesAsync();
 				RuntimeConfig rc = SettingsStore.Current;
 				HashSet<string> active = new HashSet<string>(rc.Settings.Ftp.Users.Select(u => u.Username.ToLowerInvariant()), StringComparer.Ordinal);
 				FtpUserArea.Cleanup(StagingRoot, active, DateTime.UtcNow);
@@ -426,6 +432,62 @@ namespace Timelapse.Ftp
 			catch (Exception ex)
 			{
 				Logger.Debug(ex, "FTP housekeeping");
+			}
+		}
+
+		/// <summary>
+		/// Archives (or queues) image files left in the accounts' staging areas: normally an image is archived and removed the
+		/// moment its upload finishes, so one that is still there a while later was not, because archiving failed or the
+		/// service stopped in between.  Each is removed once it is archived, queued, found to be a duplicate or rejected.
+		/// </summary>
+		internal async Task RecoverStagedImagesAsync(CancellationToken ct = default)
+		{
+			if (Interlocked.Exchange(ref recovering, 1) == 1)
+				return;
+			try
+			{
+				RuntimeConfig rc = SettingsStore.Current;
+				EnumerationOptions opts = new EnumerationOptions() { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint, IgnoreInaccessible = true };
+				foreach (FtpUserSettings u in rc.Settings.Ftp.Users)
+				{
+					CameraRuntime cam = rc.GetCamera(u.CameraId);
+					string root = Path.Combine(StagingRoot, u.Username.ToLowerInvariant());
+					if (cam == null || !Directory.Exists(root))
+						continue;
+					foreach (FileInfo f in new DirectoryInfo(root).EnumerateFiles("*", opts).ToList())
+					{
+						if (ct.IsCancellationRequested)
+							return;
+						if (f.Name.StartsWith(FtpUserArea.PartialPrefix, StringComparison.Ordinal)
+							|| !(f.Extension.Equals(".jpg", StringComparison.OrdinalIgnoreCase) || f.Extension.Equals(".jpeg", StringComparison.OrdinalIgnoreCase))
+							|| DateTime.UtcNow - f.LastWriteTimeUtc < StagedImageAge || !Archiving.TryAdd(f.FullName, 0))
+							continue;
+						try
+						{
+							byte[] data = await File.ReadAllBytesAsync(f.FullName, ct).ConfigureAwait(false);
+							(Ingestor.UploadOutcome outcome, string key, string reason) r = await Ingestor.IngestUploadAsync(cam, f.Name, data, f.CreationTimeUtc, f.LastWriteTimeUtc, ct).ConfigureAwait(false);
+							f.Delete();
+							Log.Write(0, null, u.Username, "Staged image " + FtpLog.Clean(f.Name) + " that was not archived earlier: "
+								+ (r.outcome == Ingestor.UploadOutcome.Rejected ? "rejected (" + r.reason + ")" : r.outcome.ToString().ToLowerInvariant() + " as " + cam.Id + " " + r.key) + ".");
+						}
+						catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+						{
+							Logger.Debug(ex, "Archiving staged image " + f.FullName);
+						}
+						finally
+						{
+							Archiving.TryRemove(f.FullName, out _);
+						}
+					}
+				}
+			}
+			catch (Exception ex)
+			{
+				Logger.Debug(ex, "Archiving staged images");
+			}
+			finally
+			{
+				Interlocked.Exchange(ref recovering, 0);
 			}
 		}
 

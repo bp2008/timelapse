@@ -155,6 +155,99 @@ namespace Timelapse.Tests
 			Assert.Equal(new[] { Old1 }, a.Days);
 		}
 
+		private string ArchiveRoot => Path.Combine(root, "archive");
+		private string AwayRoot => Path.Combine(root, "archive-away");
+
+		/// <summary>Simulates a network share going offline: the archive folder can no longer be found.</summary>
+		private void TakeArchiveOffline() => Directory.Move(ArchiveRoot, AwayRoot);
+		private void BringArchiveBack() => Directory.Move(AwayRoot, ArchiveRoot);
+
+		private async Task AddImage(DateOnly d, string time)
+		{
+			string path = Path.Combine(camDir, d.Year.ToString("0000"), d.Month.ToString("00"), d.Day.ToString("00") + ".bdl");
+			await store.AppendAsync(path, new[] { new KeyValuePair<string, byte[]>(d.ToString("yyyyMMdd") + time, new byte[] { 0xFF, 0xD8, 0xFF, 0xD9 }) });
+		}
+
+		[Fact]
+		public async Task OfflineArchiveKeepsTheDayListThroughScansAndRebuilds()
+		{
+			AddBundle(Old1);
+			AddBundle(Today);
+			CameraArchive a = NewArchive();
+			await a.InitializeAsync();
+			string[] cache = File.ReadAllLines(cacheFile);
+			TakeArchiveOffline();
+			await a.ScanAsync(false);
+			await a.ScanAsync(true);
+			await a.RebuildAsync();
+			Assert.Equal(new[] { Old1, Today }, a.Days);
+			Assert.Equal(cache, File.ReadAllLines(cacheFile));
+			Assert.False(a.Availability.IsAvailable(true));
+
+			// Back online: the skipped full rescan happens at the next periodic (partial) rescan, finding an old day added meanwhile.
+			BringArchiveBack();
+			AddBundle(Old2);
+			await a.ScanAsync(false);
+			Assert.Equal(new[] { Old1, Old2, Today }, a.Days);
+			Assert.True(a.Availability.LastKnown);
+		}
+
+		[Fact]
+		public async Task EmptyMountPointCountsAsOffline()
+		{
+			AddBundle(Old1);
+			CameraArchive a = NewArchive();
+			await a.InitializeAsync();
+			// The share is unmounted: its mount point is an empty local folder.
+			Directory.Move(camDir, Path.Combine(root, "cam1-away"));
+			Assert.Empty(Directory.EnumerateFileSystemEntries(ArchiveRoot));
+			await a.ScanAsync(true);
+			Assert.Equal(new[] { Old1 }, a.Days);
+			Assert.False(a.ForgetIfMissing(Old1));
+			Assert.Equal(new[] { Old1 }, a.Days);
+		}
+
+		[Fact]
+		public async Task OfflineArchiveDoesNotForgetDaysAndKeepsShowingTheLatestImage()
+		{
+			await AddImage(Old1, "080000");
+			await AddImage(Old2, "090000");
+			await AddImage(Today, "100000");
+			CameraArchive a = NewArchive();
+			await a.InitializeAsync();
+			(DateOnly? day, BundleIndex.Entry e) = await a.GetLatestAsync();
+			Assert.Equal(Today, day);
+			store.ClearCaches();
+			TakeArchiveOffline();
+			// Every request finds nothing, as on an offline share; none of it may remove days.
+			for (int i = 0; i < 3; i++)
+			{
+				(day, e) = await a.GetLatestAsync();
+				Assert.Equal(Today, day);
+				Assert.Equal(Today.ToString("yyyyMMdd") + "100000", e.Timestamp);
+				(_, BundleIndex.Entry found) = await a.FindImageAsync(Old2.ToString("yyyyMMdd") + "090000");
+				Assert.Null(found);
+			}
+			Assert.Equal(new[] { Old1, Old2, Today }, a.Days);
+			BringArchiveBack();
+			(_, BundleIndex.Entry back) = await a.FindImageAsync(Old2.ToString("yyyyMMdd") + "090000");
+			Assert.NotNull(back);
+		}
+
+		[Fact]
+		public async Task DeletedNewestDayIsStillForgottenWhileTheArchiveIsOnline()
+		{
+			await AddImage(Old1, "080000");
+			await AddImage(Old2, "090000");
+			CameraArchive a = NewArchive();
+			await a.InitializeAsync();
+			store.ClearCaches();
+			DeleteBundle(Old2);
+			(DateOnly? day, _) = await a.GetLatestAsync();
+			Assert.Equal(Old1, day);
+			Assert.Equal(new[] { Old1 }, a.Days);
+		}
+
 		[Fact]
 		public void RecentMonthsCoverAboutAMonthBackAndTwoDaysAhead()
 		{

@@ -75,6 +75,7 @@ namespace Timelapse.Tests
 			byte[] b = new byte[size];
 			new Random(seed).NextBytes(b);
 			b[0] = 0xFF; b[1] = 0xD8;
+			b[^2] = 0xFF; b[^1] = 0xD9;
 			return b;
 		}
 

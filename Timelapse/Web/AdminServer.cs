@@ -651,6 +651,7 @@ namespace Timelapse.Web
 						st.DuplicatesDiscarded,
 						st.FilesRejected,
 						st.PendingFiles,
+						st.QueuedFiles,
 						lastIngestTime = st.LastIngestUtc == null ? (long?)null : WebCommon.ToUnixMs(st.LastIngestUtc.Value),
 						lastPassTime = st.LastPassUtc == null ? (long?)null : WebCommon.ToUnixMs(st.LastPassUtc.Value),
 						st.LastError,
@@ -668,6 +669,7 @@ namespace Timelapse.Web
 				runtime = System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription,
 				memoryBytes = Environment.WorkingSet,
 				imageCache = new { cache.bytes, cache.capacity, cache.count, cache.hits, cache.misses },
+				imageArchive = new { path = rc.ArchiveRoot, available = archives.AvailabilityOf(rc.ArchiveRoot).IsAvailable() },
 				publicServiceEnabled = rc.Settings.Site.PublicServiceEnabled,
 				cameras = cams,
 			});

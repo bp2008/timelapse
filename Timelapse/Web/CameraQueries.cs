@@ -191,7 +191,7 @@ namespace Timelapse.Web
 			BundleIndex idx = await a.GetDayIndexAsync(day, ct).ConfigureAwait(false);
 			if (idx == null)
 			{
-				a.ForgetDay(day); // the bundle was removed outside Timelapse
+				a.ForgetIfMissing(day); // the bundle was removed outside Timelapse, or the archive is offline
 				return r;
 			}
 			string prefix = day.ToString("yyyyMMdd", CultureInfo.InvariantCulture);

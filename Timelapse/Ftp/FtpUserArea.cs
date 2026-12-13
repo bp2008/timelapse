@@ -275,12 +275,14 @@ namespace Timelapse.Ftp
 
 		/// <summary>
 		/// Housekeeping for the staging root: removes the areas of accounts that no longer exist, files older than a day,
-		/// abandoned partial uploads, and empty folders older than a day.
+		/// abandoned partial uploads, and empty folders older than a day.  Images are kept however old they are (they were
+		/// not archived yet; see <see cref="FtpServer.RecoverStagedImagesAsync"/>) unless the disk is nearly full.
 		/// </summary>
 		public static void Cleanup(string stagingRoot, ISet<string> activeAreaNames, DateTime nowUtc)
 		{
 			if (!Directory.Exists(stagingRoot))
 				return;
+			bool lowOnSpace = Ingest.FreeSpace.FreeBytesOf(stagingRoot) is long free && free < Ingest.FreeSpace.MinFreeBytes;
 			EnumerationOptions opts = new EnumerationOptions() { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint, IgnoreInaccessible = true };
 			foreach (DirectoryInfo area in new DirectoryInfo(stagingRoot).EnumerateDirectories())
 			{
@@ -297,8 +299,14 @@ namespace Timelapse.Ftp
 					foreach (FileInfo f in area.EnumerateFiles("*", opts).ToList())
 					{
 						TimeSpan age = nowUtc - f.LastWriteTimeUtc;
-						if (age > TimeSpan.FromDays(1) || (f.Name.StartsWith(PartialPrefix, StringComparison.Ordinal) && age > TimeSpan.FromHours(1)))
+						bool partial = f.Name.StartsWith(PartialPrefix, StringComparison.Ordinal);
+						bool image = !partial && (f.Extension.Equals(".jpg", StringComparison.OrdinalIgnoreCase) || f.Extension.Equals(".jpeg", StringComparison.OrdinalIgnoreCase));
+						if ((age > TimeSpan.FromDays(1) && (!image || lowOnSpace)) || (partial && age > TimeSpan.FromHours(1)))
+						{
 							f.Delete();
+							if (image)
+								Logger.Info("Low disk space: deleted the FTP upload " + f.FullName + ", which could not be archived for over a day.");
+						}
 					}
 					foreach (DirectoryInfo d in area.EnumerateDirectories("*", opts).OrderByDescending(d => d.FullName.Length).ToList())
 						if (nowUtc - d.LastWriteTimeUtc > TimeSpan.FromDays(1) && !d.EnumerateFileSystemInfos().Any())

@@ -371,6 +371,90 @@ namespace Timelapse.Tests
 			}
 		}
 
+		private static string StagingDir => Path.Combine(FtpServer.StagingRoot, "bi");
+
+		[Fact]
+		public async Task UploadIsKeptWhileTheArchiveIsOfflineAndArchivedOnceItIsBack()
+		{
+			CameraRuntime cam = SettingsStore.Current.GetCamera("cam1");
+			CameraArchive a = fx.Archives.Get(cam);
+			string root = a.Availability.Root, away = root + "-away";
+			Directory.CreateDirectory(root);
+			byte[] img = Jpeg(20);
+			// The archive can't be written: something that is not a folder is in its place.
+			Directory.Move(root, away);
+			File.WriteAllBytes(root, Array.Empty<byte>());
+			try
+			{
+				using TestFtpClient c = await LoggedInAsync();
+				Assert.StartsWith("226", await c.StoreAsync("20261212095500.jpg", img));
+				Assert.Empty(Directory.EnumerateFiles(StagingDir, "*", SearchOption.AllDirectories));
+				Assert.Equal(new[] { "20261212095500" }, fx.Ingestor.Pending.List("cam1").Select(x => x.key));
+				Assert.Equal(1, fx.Ingestor.GetStats("cam1").QueuedFiles);
+				// Still offline: the next pass keeps it.
+				await fx.Ingestor.IngestPendingAsync(cam, default);
+				Assert.Single(fx.Ingestor.Pending.List("cam1"));
+			}
+			finally
+			{
+				File.Delete(root);
+				Directory.Move(away, root);
+			}
+			await fx.Ingestor.IngestPendingAsync(cam, default);
+			Assert.Empty(fx.Ingestor.Pending.List("cam1"));
+			Assert.Equal(0, fx.Ingestor.GetStats("cam1").QueuedFiles);
+			Assert.Equal(img, await fx.ArchivedAsync("20261212095500"));
+		}
+
+		[Fact]
+		public async Task ImagesLeftInStagingAreArchivedByHousekeeping()
+		{
+			// As after a restart while an upload was being archived: the image is still in the staging folder.
+			Directory.CreateDirectory(StagingDir);
+			byte[] left = Jpeg(21), dup = Jpeg(22), fresh = Jpeg(23);
+			string leftPath = Path.Combine(StagingDir, "20261212100000.jpg");
+			string dupPath = Path.Combine(StagingDir, "20261212100500.jpg");
+			string freshPath = Path.Combine(StagingDir, "20261212101000.jpg");
+			string partial = Path.Combine(StagingDir, FtpUserArea.PartialPrefix + "0123.tmp");
+			try
+			{
+				using (TestFtpClient c = await LoggedInAsync())
+					Assert.StartsWith("226", await c.StoreAsync("20261212100500.jpg", Jpeg(24)));
+				File.WriteAllBytes(leftPath, left);
+				File.WriteAllBytes(dupPath, dup);
+				File.WriteAllBytes(freshPath, fresh);
+				File.WriteAllBytes(partial, left);
+				foreach (string f in new[] { leftPath, dupPath, partial })
+					File.SetLastWriteTimeUtc(f, DateTime.UtcNow.AddMinutes(-10));
+				await fx.Server.RecoverStagedImagesAsync();
+				Assert.Equal(left, await fx.ArchivedAsync("20261212100000"));
+				Assert.False(File.Exists(leftPath));
+				// The same timestamp twice: the first image stays, and the second is removed so nothing tries it again.
+				Assert.Equal(Jpeg(24), await fx.ArchivedAsync("20261212100500"));
+				Assert.False(File.Exists(dupPath));
+				// A file that may still be on its way, and a partial upload, are left alone.
+				Assert.True(File.Exists(freshPath));
+				Assert.True(File.Exists(partial));
+				Assert.Null(await fx.ArchivedAsync("20261212101000"));
+			}
+			finally
+			{
+				foreach (string f in new[] { leftPath, dupPath, freshPath, partial })
+					File.Delete(f);
+			}
+		}
+
+		[Fact]
+		public async Task SecondUploadOfATimestampIsDiscarded()
+		{
+			using TestFtpClient c = await LoggedInAsync();
+			byte[] first = Jpeg(25), second = Jpeg(26);
+			Assert.StartsWith("226", await c.StoreAsync("20261212102000.jpg", first));
+			Assert.StartsWith("226", await c.StoreAsync("20261212102000.jpg", second));
+			Assert.Equal(first, await fx.ArchivedAsync("20261212102000"));
+			Assert.Empty(Directory.EnumerateFiles(StagingDir, "*", SearchOption.AllDirectories));
+		}
+
 		[Fact]
 		public async Task NonJpegIsRejected()
 		{

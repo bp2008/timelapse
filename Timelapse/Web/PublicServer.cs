@@ -538,6 +538,18 @@ namespace Timelapse.Web
 				return;
 			}
 			byte[] data = await a.ReadImageAsync(path, entry, ct).ConfigureAwait(false);
+			if (data == null)
+			{
+				if (!a.Availability.IsAvailable(true))
+				{
+					WebCommon.Text(p, "503 Service Unavailable", "The image archive is temporarily unavailable.  Try again later.");
+					p.Response.Headers["Retry-After"] = "60";
+				}
+				else
+					WebCommon.Text(p, "404 Not Found", "Image not found.");
+				p.Response.Headers["Cache-Control"] = "no-store";
+				return;
+			}
 			p.Response.FullResponseBytes(data, "image/jpeg");
 			p.Response.Headers["Cache-Control"] = cacheControl;
 			p.Response.Headers["ETag"] = etag;

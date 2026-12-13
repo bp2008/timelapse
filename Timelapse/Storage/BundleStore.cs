@@ -63,6 +63,10 @@ namespace Timelapse.Storage
 		private const long WarmWindowBytes = 64L * 1024 * 1024;
 		private static readonly long WarmSessionTicks = TimeSpan.FromMinutes(10).Ticks;
 		private readonly CancellationTokenSource cts = new CancellationTokenSource();
+		/// <summary>Damaged bundles whose repair was started (each is tried once per run).</summary>
+		private readonly ConcurrentDictionary<string, byte> repairs = new ConcurrentDictionary<string, byte>(PathComparer);
+		/// <summary>False to never repair bundles when reading them (they are still repaired when images are added).</summary>
+		public bool RepairOnRead = true;
 		private static readonly long RevalidateTicks = TimeSpan.FromSeconds(3).Ticks;
 
 		/// <summary>Path comparer appropriate for the OS.</summary>
@@ -145,9 +149,9 @@ namespace Timelapse.Storage
 						using SafeFileHandle h = OpenRead(path);
 						long len = RandomAccess.GetLength(h);
 						BundleIndex idx = await BundleIndex.ReadAsync(h, ct).ConfigureAwait(false);
-						if (idx.WasRebuilt && len > 0)
-							Logger.Info("Bundle index was unreadable and was rebuilt in memory by scanning: " + path + " (" + idx.Count + " items)");
 						indexes.Set(path, new CachedIndex() { Index = idx, Length = len, LastWriteUtc = fi.LastWriteTimeUtc, ValidatedAt = now });
+						if (idx.WasRebuilt && len > 0 && RepairOnRead && repairs.TryAdd(path, 0))
+							_ = Task.Run(() => RepairAsync(path));
 						return idx;
 					}
 					catch (IOException) when (attempt < 4 && !ct.IsCancellationRequested)
@@ -205,9 +209,27 @@ namespace Timelapse.Storage
 		/// <summary>True if the item's data is in the memory cache.</summary>
 		public bool IsCached(string path, BundleIndex.Entry entry) => images.Contains(path + "|" + entry.Key);
 
+		/// <summary>Repairs a damaged bundle (see <see cref="AppendAsync"/>); errors are logged.</summary>
+		public async Task RepairAsync(string path)
+		{
+			try
+			{
+				await AppendAsync(path, Array.Empty<KeyValuePair<string, byte[]>>(), cts.Token).ConfigureAwait(false);
+			}
+			catch (OperationCanceledException) { }
+			catch (Exception ex)
+			{
+				Logger.Debug(ex, "Repairing bundle " + path);
+			}
+		}
+
 		/// <summary>
-		/// Appends items to a bundle (creating it and its folder if needed) and flushes to disk.  Items whose names already exist
-		/// are skipped.  Returns the names that were skipped.
+		/// <para>Appends items to a bundle (creating it and its folder if needed) and flushes to disk.  Items whose names already
+		/// exist are skipped.  Returns the names that were skipped.</para>
+		/// <para>If the bundle's index is damaged (a crash while writing it), the bundle is repaired: the items are found by
+		/// scanning, and the new items and a new index are written after everything in the file, so no byte of it is lost.
+		/// Images that were cut short are left out of the index, so a good copy of them can still be added.  With no items,
+		/// only repairs.</para>
 		/// </summary>
 		public async Task<List<string>> AppendAsync(string path, IReadOnlyList<KeyValuePair<string, byte[]>> items, CancellationToken ct = default)
 		{
@@ -221,10 +243,16 @@ namespace Timelapse.Storage
 				using (FileStream fs = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read, 1, FileOptions.None))
 				{
 					BundleIndex idx = await BundleIndex.ReadAsync(fs.SafeFileHandle, ct).ConfigureAwait(false);
-					if (idx.WasRebuilt && fs.Length > 0)
-						Logger.Info("Bundle index was unreadable; it is being rewritten from a scan of the items: " + path + " (" + idx.Count + " items recovered)");
-					newIndex = idx.Append(items, out byte[] tail, out skipped);
-					fs.Position = idx.DataEnd;
+					bool repair = idx.WasRebuilt && fs.Length > 0;
+					if (items.Count == 0 && !repair)
+						return new List<string>();
+					long writeAt = repair ? fs.Length : idx.DataEnd;
+					newIndex = idx.Append(items, writeAt, out byte[] tail, out skipped);
+					if (repair)
+						Logger.Info("Repaired the damaged bundle " + path + ": " + idx.Count + " images found and indexed again"
+							+ (idx.DroppedKeys.Count > 0 ? "; left out " + idx.DroppedKeys.Count + " that were cut short (" + string.Join(", ", idx.DroppedKeys) + "), so a good copy can be added" : "")
+							+ (idx.UnindexedBytes > 0 ? "; " + idx.UnindexedBytes + " bytes that are not part of an image were kept in the file" : "") + ".");
+					fs.Position = writeAt;
 					await fs.WriteAsync(tail, ct).ConfigureAwait(false);
 					if (fs.Length != fs.Position)
 						fs.SetLength(fs.Position);

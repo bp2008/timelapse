@@ -1221,8 +1221,26 @@ namespace Timelapse.Ftp
 			await ReplyAsync("226 Transfer complete.", ct).ConfigureAwait(false);
 		}
 
-		/// <summary>Archives an image file from the staging area and removes it.  Returns the reply to send.</summary>
+		/// <summary>
+		/// Archives an image file from the staging area (or queues it, if the archive is unavailable) and removes it.  If it can
+		/// be neither archived nor queued, it stays in the staging area, and housekeeping tries again later.  Returns the reply
+		/// to send.
+		/// </summary>
 		private async Task<string> ArchiveAsync(string v, string real, DateTime startUtc, DateTime endUtc, string successReply, CancellationToken ct)
+		{
+			if (!server.Archiving.TryAdd(real, 0))
+				return "451 The file is being archived; try again later.";
+			try
+			{
+				return await ArchiveFileAsync(v, real, startUtc, endUtc, successReply, ct).ConfigureAwait(false);
+			}
+			finally
+			{
+				server.Archiving.TryRemove(real, out _);
+			}
+		}
+
+		private async Task<string> ArchiveFileAsync(string v, string real, DateTime startUtc, DateTime endUtc, string successReply, CancellationToken ct)
 		{
 			FtpUserSettings a = account;
 			CameraRuntime cam = SettingsStore.Current.GetCamera(a.CameraId);
@@ -1249,9 +1267,9 @@ namespace Timelapse.Ftp
 			}
 			catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
 			{
-				TryDelete(real);
-				Log("Not archived: " + FtpLog.Clean(ex.Message, 200));
-				return "451 Local error; the image was not archived.";
+				// Kept in the staging area: housekeeping archives it once that works again.
+				Log("Not archived yet (kept for a later attempt): " + FtpLog.Clean(ex.Message, 200));
+				return "451 Local error; the image was not archived yet.";
 			}
 			TryDelete(real);
 			if (result.outcome == Ingestor.UploadOutcome.Rejected)
@@ -1268,7 +1286,9 @@ namespace Timelapse.Ftp
 			Interlocked.Add(ref stats.UploadBytes, bytes.Length);
 			stats.LastUploadUtc = DateTime.UtcNow;
 			stats.LastUploadName = FtpUserArea.NameOf(v);
-			Log("UPLOAD " + FtpLog.Clean(v) + " (" + bytes.Length + " bytes) -> " + cam.Id + " " + result.key + (result.outcome == Ingestor.UploadOutcome.Duplicate ? " (duplicate timestamp; discarded)" : "") + ".");
+			Log("UPLOAD " + FtpLog.Clean(v) + " (" + bytes.Length + " bytes) -> " + cam.Id + " " + result.key
+				+ (result.outcome == Ingestor.UploadOutcome.Duplicate ? " (duplicate timestamp; discarded)"
+				: result.outcome == Ingestor.UploadOutcome.Queued ? " (queued: the image archive is unavailable: " + FtpLog.Clean(result.reason, 200) + ")" : "") + ".");
 			return successReply;
 		}
 

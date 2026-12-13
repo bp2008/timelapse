@@ -18,6 +18,8 @@ namespace Timelapse.Storage
 		/// <summary>The shared bundle store.</summary>
 		public readonly BundleStore Store;
 		private readonly ConcurrentDictionary<string, CameraArchive> archives = new ConcurrentDictionary<string, CameraArchive>(StringComparer.OrdinalIgnoreCase);
+		/// <summary>Availability of each archive folder, shared by its cameras (so an outage is logged once).</summary>
+		private readonly ConcurrentDictionary<string, ArchiveAvailability> availability = new ConcurrentDictionary<string, ArchiveAvailability>(BundleStore.PathComparer);
 		private readonly CancellationTokenSource cts = new CancellationTokenSource();
 		private static readonly TimeSpan RescanInterval = TimeSpan.FromMinutes(10);
 
@@ -32,10 +34,27 @@ namespace Timelapse.Storage
 		{
 			return archives.GetOrAdd(cam.Id, id =>
 			{
-				CameraArchive a = new CameraArchive(id, cam.ArchiveDir, Store, DayCacheFile(id));
+				CameraArchive a = new CameraArchive(id, cam.ArchiveDir, Store, DayCacheFile(id), AvailabilityOf(Path.GetDirectoryName(cam.ArchiveDir.TrimEnd(Path.DirectorySeparatorChar))));
 				_ = RunSafeAsync(a, a.InitializeAsync);
 				return a;
 			});
+		}
+
+		/// <summary>The availability of an archive folder.</summary>
+		public ArchiveAvailability AvailabilityOf(string archiveRoot)
+		{
+			string root = archiveRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+			return availability.GetOrAdd(root, r => new ArchiveAvailability(r) { MayCreateRoot = IsInsideDataDir(r) });
+		}
+
+		/// <summary>True if a folder is the data folder or inside it (or no data folder is set, as in unit tests).</summary>
+		private static bool IsInsideDataDir(string dir)
+		{
+			if (AppPaths.DataDir == null)
+				return true;
+			string data = Path.GetFullPath(AppPaths.DataDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+			string d = Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+			return d.StartsWith(data, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
 		}
 
 		/// <summary>Path of a camera's day-list cache file, or null when no data folder is set (unit tests).</summary>

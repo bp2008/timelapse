@@ -319,6 +319,7 @@ function renderStatus(main) {
 		add('Version', s.version);
 		add('Running since', fmtTime(s.startedTime) + ' (' + fmtAge(s.startedTime).replace(' ago', '') + ')');
 		add('Public site', s.publicServiceEnabled ? 'Enabled' : 'Disabled (503)');
+		if (s.imageArchive) kv.append(el('dt', { text: 'Image archive' }), el('dd', { text: s.imageArchive.available ? s.imageArchive.path : s.imageArchive.path + ' can\u2019t be read (missing, empty or offline).  Day lists are kept as they are until it is back.', class: s.imageArchive.available ? '' : 'error' }));
 		add('Image cache', fmtBytes(s.imageCache.bytes) + ' of ' + fmtBytes(s.imageCache.capacity) + ', ' + s.imageCache.count + ' images, ' +
 			(s.imageCache.hits + s.imageCache.misses > 0 ? Math.round(100 * s.imageCache.hits / (s.imageCache.hits + s.imageCache.misses)) + '% hits' : 'no requests yet'));
 		add('Memory', fmtBytes(s.memoryBytes));
@@ -347,6 +348,7 @@ function renderStatus(main) {
 				add2('Last upload', fmtAge(c.ingest.lastIngestTime));
 				if (c.ingest.lastError) add2('Last error', c.ingest.lastError + ' (' + fmtAge(c.ingest.lastErrorTime) + ')', 'error');
 			}
+			if (c.ingest.queuedFiles) add2('Queued', c.ingest.queuedFiles + ' received while the image archive was unavailable; archived automatically when it is back', 'error');
 			const pub = publicCameraUrl(c.id);
 			const links = el('div', { class: 'cam-links' },
 				el('a', { href: '#cameras/' + c.id, text: 'Camera settings' }),
