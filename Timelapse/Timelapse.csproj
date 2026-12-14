@@ -8,9 +8,9 @@
 		<LangVersion>latest</LangVersion>
 		<RootNamespace>Timelapse</RootNamespace>
 		<AssemblyName>Timelapse</AssemblyName>
-		<Version>1.0.10</Version>
-		<FileVersion>1.0.10</FileVersion>
-		<AssemblyVersion>1.0.10</AssemblyVersion>
+		<Version>1.0.11</Version>
+		<FileVersion>1.0.11</FileVersion>
+		<AssemblyVersion>1.0.11</AssemblyVersion>
 		<Product>Timelapse</Product>
 		<Description>Archives and serves images uploaded by IP cameras.</Description>
 		<NeutralLanguage>en-US</NeutralLanguage>
