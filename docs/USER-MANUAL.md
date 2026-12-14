@@ -106,7 +106,7 @@ Press **Export video** (`E`) in the viewer. The panel stays open beside the imag
 - **Start** and **End:** type a date and time, or press **Image on screen** to use the image the viewer shows.
 - **Images:** every image, one per hour, or one per day at a time of day you choose (the same rules as hourly and daily playback).
 - **Format:** H.264, or H.265 where the browser can encode it. H.265 makes smaller files for the same quality, but some older devices can't play it.
-- **Size:** the camera's own size or a smaller standard height.
+- **Size:** the size of the start image, or a smaller standard height with the same shape, or **Custom** to type a width and height (even numbers, 16 to 8192). A camera's image size can change over the years: if the end image's size differs from the start image's, its sizes are offered too. Images whose size differs from the video's are scaled to fit with a high-quality (Lanczos) filter, keeping their shape, and centered, with black bars where the shapes differ.
 - **Frame rate:** 1 to 120 frames per second (default 30).
 - **Rate control:**
   - **Target bit rate:** the encoder aims for this average bit rate (Mbit/s), so the file size is known in advance. The default follows the size and frame rate.

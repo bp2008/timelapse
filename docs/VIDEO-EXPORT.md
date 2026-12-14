@@ -18,7 +18,7 @@ The visitor's browser downloads every image in the chosen range and encodes the 
   - one per day, the nearest to a chosen time of day.
   These are the same rules as the viewer's hourly and daily playback. They are implemented in `FrameSelection` (C#) and `viewer.js`.
 - **Format:** H.264 or H.265. H.265 is offered only if the browser can encode it.
-- **Size:** the camera's own size, or a smaller standard height.
+- **Size:** the size of the first image to export, and smaller standard heights with the same shape; also those of the last image if its size differs (a camera's size can change over the years); or a custom width and height (even, 16 to 8192). Only the first and last images are read to find their sizes: the frame list is made from bundle indexes alone, and reading every image's header would cost a disk read per frame. They are read once the count reaches them, from the images kept in the browser or the server (the export reads them again from the HTTP cache).
 - **Frame rate:** 1 to 120 fps, default 30.
 - **Rate control:**
   - **Target bit rate:** the default scales with size and frame rate, and can be changed. The file size is known in advance.
@@ -44,7 +44,7 @@ Before starting, the panel shows the number of images, the video's length, the e
    - The encoder is told at most 30 fps, with the bit rate scaled so each frame gets the same bits. Encoding isn't real time, so the frame rate only feeds the encoder's rate control, and the MP4 file sets the real frame rate. Hardware encoders often refuse large pictures at high frame rates: one tested took 1440p and 4K only up to 30 fps, which left 4K at 120 fps with no H.265 encoder at all. Chrome's software H.264 encoder overshot the bit rate by 75% at 120 fps but hit it within 1% at 30 fps.
    - Because of that, the level the encoder writes fits its 30 fps. When the MP4 is written, the level in the avcC / hvcC record and in its parameter sets (SPS, and VPS for H.265) is raised to what the size and real frame rate need.
    - There are no encoder presets: WebCodecs offers no speed/quality preset, only `latencyMode` (`quality` is used) and a hardware/software preference.
-   - Images of a different size are scaled to fit, with black bars, on an `OffscreenCanvas`.
+   - Images of a different size are scaled to fit, keeping their shape, centered, with black bars (`FitScaler`). The scaling is a Lanczos-3 filter in a WebGL2 shader, in two passes (rows into a 16-bit float texture, then columns onto the canvas). When reducing, the kernel is widened by the reduction factor, so every source pixel counts; the browser's own "high" smoothing doesn't do that between 50% and 100%, so fine detail aliased and shimmered from frame to frame. It takes about 2–3 ms a frame. Reductions beyond 40 times are halved first, to keep the shader within 257 taps. Without WebGL2 the image is halved (each step averages 2 × 2 pixels) while it is at least twice the target size, and the rest is drawn with the browser's high-quality smoothing.
    - There is no throttling: the export runs as fast as downloading, decoding and encoding allow. The panel shows the encoding rate in frames per second, the percentage done and the time left.
 4. **Save as it goes.**
    - A key frame is forced every 2 seconds of video.

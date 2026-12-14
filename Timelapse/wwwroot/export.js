@@ -20,6 +20,7 @@ const BITS_PER_PIXEL = { avc: 0.1, hevc: 0.06 }; // default bit rate per pixel a
 // bit rate by 75% at 120 fps but hit it within 1% at 30.
 const MAX_ENCODER_FPS = 30;
 const DEFAULT_QUALITY = 26; // constant quality: the quantizer (0-51, lower is better)
+const MIN_SIZE = 16, MAX_SIZE = 8192; // a custom video size's width and height
 const KEEP_IMAGES_KEY = 'tl.exportKeepImages';
 const KEEP_IMAGES_MAX_USE = 0.7; // stop keeping images once the site uses this share of its storage quota
 
@@ -141,6 +142,280 @@ async function runningElsewhere() {
 	catch { return new Set(); }
 }
 
+/** Vertex shader for the resampler: one triangle covering the viewport. */
+const RESAMPLE_VS = `#version 300 es
+in vec2 pos;
+void main() { gl_Position = vec4(pos, 0.0, 1.0); }`;
+
+/**
+ * Fragment shader for one pass (horizontal or vertical) of a Lanczos-3 resampler.  When reducing, the kernel is widened by
+ * the reduction factor, so every source pixel contributes (an area-correct filter); when enlarging it is plain Lanczos-3.
+ */
+const RESAMPLE_FS = `#version 300 es
+precision highp float;
+precision highp int;
+uniform sampler2D src;
+uniform bool horizontal;
+uniform float scale;   // output size / input size, along the pass's direction
+uniform int inSize;    // input size along the pass's direction
+uniform int support;   // taps on each side of the centre
+uniform vec2 origin;   // the viewport's origin in window coordinates
+uniform int flipRows;  // the output height, to write rows top-down onto the canvas; 0 for none
+out vec4 color;
+const float PI = 3.141592653589793;
+float lanczos3(float x) {
+	x = abs(x);
+	if (x < 1e-5) return 1.0;
+	if (x >= 3.0) return 0.0;
+	float a = PI * x;
+	return 3.0 * sin(a) * sin(a / 3.0) / (a * a);
+}
+void main() {
+	ivec2 o = ivec2(gl_FragCoord.xy - origin);
+	if (flipRows > 0) o.y = flipRows - 1 - o.y;
+	float c = (float(horizontal ? o.x : o.y) + 0.5) / scale - 0.5; // the output pixel's centre in input pixels
+	float k = min(scale, 1.0);
+	int first = int(floor(c)) - support;
+	vec4 sum = vec4(0.0);
+	float wsum = 0.0;
+	for (int i = 0; i < 257; i++) {
+		if (i > 2 * support) break;
+		int s = first + i;
+		float w = lanczos3((float(s) - c) * k);
+		int t = clamp(s, 0, inSize - 1);
+		sum += w * texelFetch(src, horizontal ? ivec2(t, o.y) : ivec2(o.x, t), 0);
+		wsum += w;
+	}
+	color = vec4(sum.rgb / wsum, 1.0);
+}`;
+
+/**
+ * Scales images on the graphics processor with a Lanczos-3 filter, in two passes (rows, then columns), into a WebGL
+ * canvas.  The first pass is kept in a 16-bit float texture where the browser allows, so the filter's negative lobes
+ * aren't clipped halfway.
+ */
+class LanczosResampler {
+	/** A resampler for pictures of a size, or null if this browser can't make one. */
+	static create(width, height) {
+		try {
+			const r = new LanczosResampler(width, height);
+			return r.gl ? r : null;
+		}
+		catch (e) {
+			console.info('High-quality scaling on the graphics processor is not available; using the browser’s own scaling.', e);
+			return null;
+		}
+	}
+
+	constructor(width, height) {
+		this.W = width;
+		this.H = height;
+		this.canvas = new OffscreenCanvas(width, height);
+		const gl = this.canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, preserveDrawingBuffer: true });
+		if (!gl) return;
+		const shader = (type, code) => {
+			const sh = gl.createShader(type);
+			gl.shaderSource(sh, code);
+			gl.compileShader(sh);
+			if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh));
+			return sh;
+		};
+		const prog = gl.createProgram();
+		gl.attachShader(prog, shader(gl.VERTEX_SHADER, RESAMPLE_VS));
+		gl.attachShader(prog, shader(gl.FRAGMENT_SHADER, RESAMPLE_FS));
+		gl.linkProgram(prog);
+		if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+		gl.useProgram(prog);
+		this.u = {};
+		for (const n of ['src', 'horizontal', 'scale', 'inSize', 'support', 'origin', 'flipRows']) this.u[n] = gl.getUniformLocation(prog, n);
+		gl.uniform1i(this.u.src, 0);
+		const buf = gl.createBuffer();
+		gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+		gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+		const loc = gl.getAttribLocation(prog, 'pos');
+		gl.enableVertexAttribArray(loc);
+		gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+		this.float = !!gl.getExtension('EXT_color_buffer_float');
+		this.maxSize = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+		this.srcTex = this.texture(gl);
+		this.midTex = this.texture(gl);
+		this.midSize = null;
+		this.fbo = gl.createFramebuffer();
+		this.gl = gl;
+	}
+
+	texture(gl) {
+		const t = gl.createTexture();
+		gl.bindTexture(gl.TEXTURE_2D, t);
+		gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+		gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+		gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+		gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+		return t;
+	}
+
+	/** Taps on each side for a scale factor. */
+	static support(scale) { return Math.ceil(3 / Math.min(scale, 1)); }
+
+	/** Whether an image of a size can be scaled to a rectangle (within the texture size and the shader's taps). */
+	canScale(w, h, r) {
+		return w <= this.maxSize && h <= this.maxSize && LanczosResampler.support(r.w / w) <= 128 && LanczosResampler.support(r.h / h) <= 128;
+	}
+
+	/** Draws the image (w × h pixels) scaled into the rectangle r of a black picture; returns the canvas. */
+	draw(img, w, h, r) {
+		const gl = this.gl;
+		if (gl.isContextLost()) throw new Error('The graphics context was lost.');
+		gl.activeTexture(gl.TEXTURE0);
+		gl.bindTexture(gl.TEXTURE_2D, this.srcTex);
+		gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, img);
+		// Pass 1: rows, into a texture r.w × h.
+		gl.bindTexture(gl.TEXTURE_2D, this.midTex);
+		if (!this.midSize || this.midSize[0] !== r.w || this.midSize[1] !== h) {
+			gl.texImage2D(gl.TEXTURE_2D, 0, this.float ? gl.RGBA16F : gl.RGBA8, r.w, h, 0, gl.RGBA, this.float ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE, null);
+			this.midSize = [r.w, h];
+		}
+		gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
+		gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.midTex, 0);
+		if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw new Error('The graphics processor can’t render this picture size.');
+		gl.bindTexture(gl.TEXTURE_2D, this.srcTex);
+		gl.viewport(0, 0, r.w, h);
+		this.pass(true, r.w / w, w, [0, 0], 0);
+		// Pass 2: columns, onto the canvas (whose rows go bottom-up).
+		gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+		gl.bindTexture(gl.TEXTURE_2D, this.midTex);
+		gl.viewport(0, 0, this.W, this.H);
+		gl.clearColor(0, 0, 0, 1);
+		gl.clear(gl.COLOR_BUFFER_BIT);
+		const y = this.H - r.y - r.h;
+		gl.viewport(r.x, y, r.w, r.h);
+		this.pass(false, r.h / h, h, [r.x, y], r.h);
+		const err = gl.getError();
+		if (err) throw new Error('WebGL error ' + err);
+		return this.canvas;
+	}
+
+	pass(horizontal, scale, inSize, origin, flipRows) {
+		const gl = this.gl, u = this.u;
+		gl.uniform1i(u.horizontal, horizontal ? 1 : 0);
+		gl.uniform1f(u.scale, scale);
+		gl.uniform1i(u.inSize, inSize);
+		gl.uniform1i(u.support, LanczosResampler.support(scale));
+		gl.uniform2f(u.origin, origin[0], origin[1]);
+		gl.uniform1i(u.flipRows, flipRows);
+		gl.drawArrays(gl.TRIANGLES, 0, 3);
+	}
+}
+
+/**
+ * Makes the video's pictures from images of any size: an image is scaled to fit, keeping its shape, and centered, with
+ * black bars where the shapes differ.  The scaling is a Lanczos-3 filter on the graphics processor (see
+ * LanczosResampler).  Where that isn't available, large reductions are made in halving steps, each of which averages 2 × 2
+ * pixels, and the rest with the browser's high-quality smoothing.  (One smoothing step from a much bigger image skips most
+ * of its pixels, which makes fine detail jagged and shimmer from frame to frame.)
+ */
+export class FitScaler {
+	constructor(width, height, { gpu = true } = {}) {
+		this.W = width;
+		this.H = height;
+		this.canvas = new OffscreenCanvas(width, height);
+		this.ctx = FitScaler.context(this.canvas);
+		this.steps = [null, null]; // two canvases for the halving steps, used in turn
+		this.gpu = gpu ? LanczosResampler.create(width, height) : null;
+	}
+
+	/** The scaling method in use: "lanczos3" or "canvas". */
+	get method() { return this.gpu ? 'lanczos3' : 'canvas'; }
+
+	static context(canvas) {
+		const ctx = canvas.getContext('2d', { alpha: false });
+		ctx.imageSmoothingEnabled = true;
+		ctx.imageSmoothingQuality = 'high';
+		return ctx;
+	}
+
+	/** Where an image of a size goes in the picture: { x, y, w, h } in whole pixels. */
+	static fit(srcW, srcH, W, H) {
+		const s = Math.min(W / srcW, H / srcH);
+		const w = clamp(Math.round(srcW * s), 1, W), h = clamp(Math.round(srcH * s), 1, H);
+		return { x: Math.floor((W - w) / 2), y: Math.floor((H - h) / 2), w, h };
+	}
+
+	/** Draws an image (or black, for null) and returns the canvas holding the picture. */
+	draw(src) {
+		const r = src ? FitScaler.fit(src.width, src.height, this.W, this.H) : null;
+		if (r && this.gpu) {
+			try {
+				// Extreme reductions (more than 40 times) are halved first, to keep the filter's taps within its limit.
+				const [img, w, h] = this.halve(src, r, 40);
+				if (this.gpu.canScale(w, h, r)) return this.gpu.draw(img, w, h, r);
+			}
+			catch (e) {
+				console.warn('High-quality scaling on the graphics processor failed; using the browser’s own scaling from now on.', e);
+				this.gpu = null;
+			}
+		}
+		const { W, H, ctx } = this;
+		if (!r || r.w < W || r.h < H) {
+			ctx.fillStyle = '#000';
+			ctx.fillRect(0, 0, W, H);
+		}
+		if (!r) return this.canvas;
+		const [img, w, h] = this.halve(src, r, 2);
+		ctx.drawImage(img, 0, 0, w, h, r.x, r.y, r.w, r.h);
+		return this.canvas;
+	}
+
+	/** Halves an image (averaging 2 × 2 pixels) while it is at least `factor` times the rectangle's size: [image, w, h]. */
+	halve(src, r, factor) {
+		let img = src, w = src.width, h = src.height, k = 0;
+		while (w >= r.w * factor && h >= r.h * factor) {
+			const nw = Math.round(w / 2), nh = Math.round(h / 2);
+			const step = this.step(k, nw, nh);
+			step.ctx.drawImage(img, 0, 0, w, h, 0, 0, nw, nh);
+			img = step.canvas;
+			w = nw;
+			h = nh;
+			k ^= 1;
+		}
+		return [img, w, h];
+	}
+
+	step(k, w, h) {
+		let s = this.steps[k];
+		if (!s) {
+			const canvas = new OffscreenCanvas(w, h);
+			s = this.steps[k] = { canvas, ctx: FitScaler.context(canvas) };
+		}
+		else if (s.canvas.width !== w || s.canvas.height !== h) {
+			s.canvas.width = w; // resizing resets the context's settings
+			s.canvas.height = h;
+			s.ctx.imageSmoothingEnabled = true;
+			s.ctx.imageSmoothingQuality = 'high';
+		}
+		return s;
+	}
+}
+
+/** The size of an archived image ({ w, h }), from the images kept in this browser or the server; null if it can't be read. */
+async function imageSize(camera, ts, signal) {
+	let blob = null;
+	try { blob = await store.getImage(camera, ts); }
+	catch { /* not kept: download it */ }
+	if (!blob) {
+		const r = await fetch(imageUrl(camera, ts), { signal, credentials: 'same-origin' });
+		if (!r.ok) return null;
+		blob = await r.blob();
+	}
+	try {
+		const b = await createImageBitmap(blob);
+		const size = { w: b.width, h: b.height };
+		b.close();
+		return size;
+	}
+	catch { return null; }
+}
+
 // ------------------------------------------------------------------ runner
 
 /** The export running in this page, if any; panels listen for its progress. */
@@ -210,9 +485,7 @@ class Runner {
 			error: e => this.fail(e),
 		});
 		encoder.configure(job.config);
-		const canvas = new OffscreenCanvas(W, H);
-		const ctx = canvas.getContext('2d', { alpha: false });
-		ctx.imageSmoothingQuality = 'high';
+		const scaler = new FitScaler(W, H);
 		const abort = new AbortController();
 		const total = this.frames.length;
 		const startAt = job.done;
@@ -250,16 +523,8 @@ class Runner {
 				let frame;
 				if (src && src.width === W && src.height === H)
 					frame = new VideoFrame(src, { timestamp, duration, alpha: 'discard' });
-				else {
-					ctx.fillStyle = '#000';
-					ctx.fillRect(0, 0, W, H);
-					if (src) {
-						const s = Math.min(W / src.width, H / src.height);
-						const dw = src.width * s, dh = src.height * s;
-						ctx.drawImage(src, (W - dw) / 2, (H - dh) / 2, dw, dh);
-					}
-					frame = new VideoFrame(canvas, { timestamp, duration, alpha: 'discard' });
-				}
+				else
+					frame = new VideoFrame(scaler.draw(src), { timestamp, duration, alpha: 'discard' }); // another size: scaled to fit
 				encoder.encode(frame, { keyFrame: (i - startAt) % gop === 0, ...quantizer });
 				frame.close();
 				while (encoder.encodeQueueSize > MAX_ENCODE_QUEUE && !this.failure)
@@ -480,6 +745,9 @@ export class ExportPanel {
 		this.rows = new Map();
 		this.atEdited = false;
 		this.bitrateEdited = false;
+		this.sizeEdited = false; // the size was chosen, so it is kept when the choices change
+		this.sizes = { start: null, end: null }; // sizes of the first and last image to export: { ts, w, h }
+		this.sizeCache = new Map();             // image sizes by timestamp
 		this.build();
 		this.onManager = kind => {
 			if (!this.dialog.open) return;
@@ -519,6 +787,11 @@ export class ExportPanel {
 		this.codecSel = el('select');
 		this.codecSel.append(el('option', { value: 'avc', text: 'H.264' }), el('option', { value: 'hevc', text: 'H.265 (HEVC)' }));
 		this.sizeSel = el('select');
+		this.customW = el('input', { type: 'number', min: String(MIN_SIZE), max: String(MAX_SIZE), step: '2', inputmode: 'numeric', 'aria-label': 'Width' });
+		this.customH = el('input', { type: 'number', min: String(MIN_SIZE), max: String(MAX_SIZE), step: '2', inputmode: 'numeric', 'aria-label': 'Height' });
+		this.customField = el('div', { class: 'ex-cols' }, field('Width (pixels)', this.customW), field('Height (pixels)', this.customH));
+		this.customField.hidden = true;
+		this.sizeHelp = el('p', { class: 'ex-help' });
 		this.fpsIn = el('input', { type: 'number', min: '1', max: '120', step: '1', value: '30', inputmode: 'numeric' });
 		this.bitrateIn = el('input', { type: 'number', min: '0.1', max: '200', step: '0.1', inputmode: 'decimal' });
 		this.modeSel = el('select');
@@ -540,6 +813,7 @@ export class ExportPanel {
 			el('div', { class: 'ex-row' }, field('End', this.toIn), useCurrent(this.toIn)),
 			field('Images', this.stepSel), this.atField, this.hourHelp,
 			el('div', { class: 'ex-cols' }, field('Format', this.codecSel), field('Size', this.sizeSel)),
+			this.customField, this.sizeHelp,
 			field('Rate control', this.modeSel),
 			el('div', { class: 'ex-cols' }, field('Frame rate (fps)', this.fpsIn), this.bitrateField, this.qpField),
 			this.modeHelp,
@@ -574,7 +848,19 @@ export class ExportPanel {
 		this.stepSel.addEventListener('change', () => this.updateForm(true));
 		this.atIn.addEventListener('input', () => { this.atEdited = true; this.updateForm(true); });
 		this.codecSel.addEventListener('change', () => { this.updateForm(false); this.checkQuality(); });
-		this.sizeSel.addEventListener('change', () => { this.updateForm(false); this.checkQuality(); });
+		this.sizeSel.addEventListener('change', () => {
+			this.sizeEdited = true;
+			if (this.sizeSel.value === 'custom' && !this.customW.value) {
+				// Start from the size chosen before.
+				const prev = this.lastSize || this.firstSizeChoice();
+				this.customW.value = String(prev.w);
+				this.customH.value = String(prev.h);
+			}
+			this.updateForm(false);
+			this.checkQuality();
+		});
+		for (const input of [this.customW, this.customH])
+			input.addEventListener('input', () => { this.updateForm(false); this.checkQuality(); });
 		this.fpsIn.addEventListener('input', () => this.updateForm(false));
 		this.bitrateIn.addEventListener('input', () => { this.bitrateEdited = true; this.updateForm(false); });
 		this.modeSel.addEventListener('change', () => this.updateForm(false));
@@ -584,19 +870,104 @@ export class ExportPanel {
 		this.checkQuality();
 	}
 
-	/** Size choices: the camera's own size and smaller standard heights with the same shape. */
-	fillSizes() {
-		const src = this.v.sourceSize();
-		this.src = src;
-		this.sizeSel.replaceChildren();
-		if (!src) { this.sizeSel.append(el('option', { value: '1920x1080', text: '1920 × 1080' })); return; }
-		const even = n => Math.max(2, Math.round(n / 2) * 2);
-		this.sizeSel.append(el('option', { value: even(src.w) + 'x' + even(src.h), text: 'Original (' + even(src.w) + ' × ' + even(src.h) + ')' }));
-		for (const h of [2160, 1440, 1080, 720, 480]) {
-			if (h >= src.h) continue;
-			const w = even(src.w * h / src.h);
-			this.sizeSel.append(el('option', { value: w + 'x' + h, text: h + 'p (' + w + ' × ' + h + ')' }));
+	/**
+	 * The images whose sizes the size choices are based on: the first and last image to export (once they are known; a
+	 * camera's image size can change over the years), or else the image on screen.  [{ label, w, h }]
+	 */
+	sizeSources() {
+		const { start, end } = this.knownSizes();
+		const list = [];
+		if (start) list.push({ label: 'Start image', w: start.w, h: start.h });
+		if (end && !(start && end.w === start.w && end.h === start.h)) list.push({ label: 'End image', w: end.w, h: end.h });
+		if (!list.length) {
+			const shown = this.v.sourceSize();
+			if (shown) list.push({ label: 'Image on screen', w: shown.w, h: shown.h });
 		}
+		return list;
+	}
+
+	/**
+	 * Size choices: for each size of image (see sizeSources), its own size and smaller standard heights with the same
+	 * shape; then Custom.  The choice is kept if it is still there and was made by the visitor.
+	 */
+	fillSizes() {
+		const before = this.sizeSel.value;
+		const sources = this.sizeSources();
+		const even = n => Math.max(2, Math.round(n / 2) * 2);
+		const seen = new Set();
+		const options = src => {
+			const list = [];
+			const add = (w, h, text) => { if (!seen.has(w + 'x' + h)) { seen.add(w + 'x' + h); list.push(el('option', { value: w + 'x' + h, text })); } };
+			add(even(src.w), even(src.h), 'Original (' + even(src.w) + ' × ' + even(src.h) + ')');
+			for (const h of [2160, 1440, 1080, 720, 480]) {
+				if (h >= src.h) continue;
+				const w = even(src.w * h / src.h);
+				add(w, h, h + 'p (' + w + ' × ' + h + ')');
+			}
+			return list;
+		};
+		this.sizeSel.replaceChildren();
+		if (!sources.length) this.sizeSel.append(el('option', { value: '1920x1080', text: '1920 × 1080' }));
+		else if (sources.length === 1) this.sizeSel.append(...options(sources[0]));
+		else for (const src of sources) this.sizeSel.append(el('optgroup', { label: src.label + ': ' + src.w + ' × ' + src.h }, ...options(src)));
+		this.sizeSel.append(el('option', { value: 'custom', text: 'Custom…' }));
+		const keep = this.sizeEdited && [...this.sizeSel.options].some(o => o.value === before);
+		this.sizeSel.value = keep ? before : this.sizeSel.options[0].value;
+	}
+
+	/** The detected sizes of the first and last image, if they are in the chosen range (not left from an earlier one). */
+	knownSizes() {
+		const from = inputToTs(this.fromIn.value), to = inputToTs(this.toIn.value);
+		const inRange = s => s && from && to && s.ts >= from && s.ts <= to ? s : null;
+		return { start: inRange(this.sizes.start), end: inRange(this.sizes.end) };
+	}
+
+	/** The first size choice's width and height. */
+	firstSizeChoice() {
+		const [w, h] = this.sizeSel.options[0].value.split('x').map(Number);
+		return { w, h };
+	}
+
+	/** The chosen video size: { w, h, custom }. */
+	outputSize() {
+		if (this.sizeSel.value === 'custom') return { w: Math.round(+this.customW.value), h: Math.round(+this.customH.value), custom: true };
+		const [w, h] = this.sizeSel.value.split('x').map(Number);
+		return { w, h, custom: false };
+	}
+
+	/**
+	 * Reads the size of the first or last image to export (which), and updates the size choices.  Only these two are read:
+	 * checking every image would mean reading each one while the images are counted, which would make that much slower.
+	 */
+	async detectSize(which, plan, ts) {
+		let size = this.sizeCache.get(ts);
+		if (size === undefined) {
+			try { size = await imageSize(this.v.cameraId, ts, this.planAbort?.signal); }
+			catch { size = null; }
+			if (size) this.sizeCache.set(ts, size);
+		}
+		if (plan !== this.plan || !size) return; // another range was chosen meanwhile
+		const old = this.sizes[which];
+		if (old && old.ts === ts && old.w === size.w && old.h === size.h) return;
+		this.sizes[which] = { ts, w: size.w, h: size.h };
+		this.fillSizes();
+		this.updateForm(false);
+		this.checkQuality();
+	}
+
+	/** Explains how images of other sizes are fitted into the chosen size. */
+	showSizeHelp(out) {
+		const { start, end } = this.knownSizes();
+		const lines = [];
+		const differs = s => s && (s.w !== out.w || s.h !== out.h) && !(Math.abs(s.w - out.w) <= 1 && Math.abs(s.h - out.h) <= 1);
+		if (start && end && (start.w !== end.w || start.h !== end.h))
+			lines.push('The start image is ' + start.w + ' × ' + start.h + ' and the end image ' + end.w + ' × ' + end.h + ': the camera’s image size changed in this range.');
+		if (differs(start) || differs(end) || (start && end && (start.w !== end.w || start.h !== end.h)))
+			lines.push('Images of another size are scaled to fit the video, keeping their shape, and centered, with black bars where the shapes differ.');
+		else if (out.custom)
+			lines.push('Images of another size than this are scaled to fit, keeping their shape, with black bars where the shapes differ.');
+		this.sizeHelp.textContent = lines.join('  ');
+		this.sizeHelp.hidden = !lines.length;
 	}
 
 	async checkHevc() {
@@ -612,9 +983,10 @@ export class ExportPanel {
 	/** Constant quality is offered only where the encoder supports it (hardware encoders usually do; software H.264 doesn't). */
 	async checkQuality() {
 		const opt = this.modeSel.querySelector('option[value=quality]');
-		const [w, h] = this.sizeSel.value.split('x').map(Number);
+		const { w, h } = this.outputSize();
 		const codec = this.codecSel.value;
 		const token = this.qualityToken = {};
+		if (!this.validSize(w, h)) return;
 		const cfg = await findConfig(codec, w, h, 30, 1e6, true);
 		if (token !== this.qualityToken) return; // the form changed meanwhile
 		opt.disabled = !cfg;
@@ -627,7 +999,7 @@ export class ExportPanel {
 		const from = inputToTs(this.fromIn.value), to = inputToTs(this.toIn.value);
 		const step = this.stepSel.value;
 		const at = step === 'day' ? timeToHms(this.atIn.value) : from && from.substring(8);
-		const [w, h] = this.sizeSel.value.split('x').map(Number);
+		const { w, h, custom } = this.outputSize();
 		const fps = Math.round(+this.fpsIn.value);
 		const codec = this.codecSel.value;
 		const bitrate = Math.round(+this.bitrateIn.value * 1e6);
@@ -637,14 +1009,26 @@ export class ExportPanel {
 		if (!from || !to) error = 'Choose a start and an end.';
 		else if (to < from) error = 'The end is before the start.';
 		else if (step === 'day' && !at) error = 'Choose a time of day.';
+		else if (custom && !this.validSize(w, h)) error = 'The width and height must be whole numbers from ' + MIN_SIZE + ' to ' + nf.format(MAX_SIZE) + '.';
+		else if (custom && (w % 2 || h % 2)) error = 'The width and height must be even numbers (the video formats need that).';
 		else if (!(fps >= 1 && fps <= 120)) error = 'The frame rate must be between 1 and 120.';
 		else if (mode === 'bitrate' && !(bitrate >= 1e5 && bitrate <= 2e8)) error = 'The bit rate must be between 0.1 and 200 Mbit/s.';
 		else if (mode === 'quality' && !(Number.isInteger(qp) && qp >= 0 && qp <= 51)) error = 'The quality must be a whole number from 0 to 51.';
 		return { from, to, step, at, w, h, fps, codec, bitrate, mode, qp, error, key: [this.v.cameraId, from, to, step, at].join('|') };
 	}
 
+	/** Whether a width and height are within the limits of a custom size. */
+	validSize(w, h) {
+		return Number.isInteger(w) && Number.isInteger(h) && w >= MIN_SIZE && h >= MIN_SIZE && w <= MAX_SIZE && h <= MAX_SIZE;
+	}
+
 	updateForm(rangeChanged) {
 		const step = this.stepSel.value;
+		if (rangeChanged) this.fillSizes();
+		const out = this.outputSize();
+		this.customField.hidden = !out.custom;
+		if (this.validSize(out.w, out.h)) this.lastSize = out;
+		this.showSizeHelp(out);
 		this.atField.hidden = step !== 'day';
 		const f = inputToTs(this.fromIn.value);
 		this.hourHelp.hidden = step !== 'hour' || !f;
@@ -655,8 +1039,8 @@ export class ExportPanel {
 		this.modeHelp.textContent = quality
 			? 'Every image gets the same quality, so the file is as big as the images need.  Lower numbers mean better quality and bigger files: 6 lower makes the file about twice as big.  20 is very high quality; 26 is the default.'
 			: 'The encoder aims for this average bit rate, so the file size is known in advance.  Images with a lot of detail get less quality than at constant quality.';
-		if (!this.bitrateEdited) {
-			const [w, h] = this.sizeSel.value.split('x').map(Number);
+		if (!this.bitrateEdited && this.validSize(out.w, out.h)) {
+			const { w, h } = out;
 			const fps = clamp(Math.round(+this.fpsIn.value) || 30, 1, 120);
 			this.bitrateIn.value = String(clamp(Math.round(w * h * fps * BITS_PER_PIXEL[this.codecSel.value] / 1e5) / 10, 0.5, 200));
 		}
@@ -683,6 +1067,7 @@ export class ExportPanel {
 				const q = new URLSearchParams({ from, to: p.to, step: p.step });
 				if (p.at) q.set('at', p.at);
 				const r = await getJSON('/api/cameras/' + encodeURIComponent(this.v.cameraId) + '/frames?' + q, abort.signal);
+				if (!plan.frames.length && r.frames.length) this.detectSize('start', plan, r.frames[0]);
 				plan.frames.push(...r.frames);
 				plan.bytes += r.bytes;
 				from = plan.through = r.next;
@@ -690,6 +1075,7 @@ export class ExportPanel {
 			}
 			plan.complete = !abort.signal.aborted;
 			if (plan.complete) {
+				if (plan.frames.length) this.detectSize('end', plan, plan.frames[plan.frames.length - 1]);
 				this.updateKept();
 				if (this.queued === plan.key) { this.queued = null; this.start(); }
 			}
@@ -769,6 +1155,13 @@ export class ExportPanel {
 		this.startBtn.title = manager.runner && !queued ? 'Another export is running' : counting && !queued ? 'Starts the export when the images are counted' : '';
 	}
 
+	/** The largest image size known in the range, for the memory the export may use for images waiting to be encoded. */
+	largestSource(p) {
+		let best = { w: p.w, h: p.h };
+		for (const s of this.sizeSources()) if (s.w * s.h > best.w * best.h) best = s;
+		return { srcWidth: best.w, srcHeight: best.h };
+	}
+
 	cancelQueued() {
 		this.queued = null;
 		this.showEstimate();
@@ -797,7 +1190,7 @@ export class ExportPanel {
 				from: p.from, to: p.to, first, last, step: p.step, at: p.at,
 				codec: p.codec, config, width: p.w, height: p.h, fps: p.fps,
 				rateMode: p.mode, bitrate: quality ? null : p.bitrate, qp: quality ? p.qp : null,
-				srcWidth: this.src ? this.src.w : p.w, srcHeight: this.src ? this.src.h : p.h,
+				...this.largestSource(p),
 				total: plan.frames.length, imageBytes: plan.bytes,
 				status: 'paused', error: null, done: 0, segments: 0, bytes: 0, descs: [], elapsedMs: 0, missing: 0,
 				fileName: this.v.cameraId + '_' + first.substring(0, 8) + '-' + first.substring(8) + '_to_' + last.substring(0, 8) + '-' + last.substring(8)
@@ -930,8 +1323,13 @@ export class ExportPanel {
 		const hevc = this.codecSel.querySelector('option[value=hevc]');
 		this.codecSel.value = job.codec === 'hevc' && hevc.disabled ? 'avc' : job.codec;
 		const size = job.width + 'x' + job.height;
-		if (![...this.sizeSel.options].some(o => o.value === size)) this.sizeSel.append(el('option', { value: size, text: job.width + ' × ' + job.height }));
-		this.sizeSel.value = size;
+		if ([...this.sizeSel.options].some(o => o.value === size)) this.sizeSel.value = size;
+		else {
+			this.sizeSel.value = 'custom';
+			this.customW.value = String(job.width);
+			this.customH.value = String(job.height);
+		}
+		this.sizeEdited = true;
 		set(this.fpsIn, job.fps);
 		this.modeSel.value = job.rateMode === 'quality' ? 'quality' : 'bitrate';
 		this.bitrateEdited = !!job.bitrate; // a constant-quality export: the bit rate goes back to the automatic one
@@ -1005,7 +1403,7 @@ export class ExportPanel {
 
 	open() {
 		if (!this.dialog.open) {
-			if (this.sizeSel && !this.src) { this.fillSizes(); this.updateForm(false); }
+			if (this.sizeSel && !this.sizes.start && !this.sizes.end) { this.fillSizes(); this.updateForm(false); }
 			this.dialog.show();
 			this.refreshJobs();
 			(this.dialog.querySelector('input, select, button:not(.dialog-close)') || this.dialog).focus();
