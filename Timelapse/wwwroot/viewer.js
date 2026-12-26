@@ -557,8 +557,10 @@ class Viewer {
 		// The period is read while waiting, so a speed change applies at once: time already waited counts toward the
 		// new period, and if that is already longer, the next frame is shown immediately.
 		let base = -Infinity; // the time the frame on screen was due
+		let playedStep = null; // the step (see STEPS) that the last frame shown by this playback was chosen with
 		const dueTime = () => token === this.playToken ? base + 1000 / this.fps : -Infinity;
 		while (this.playing && token === this.playToken) {
+			const step = this.step; // may change while the frame loads
 			let next;
 			try {
 				next = await this.advance(this.cur);
@@ -573,7 +575,12 @@ class Viewer {
 				await this.pollLatest(true);
 				if (token !== this.playToken) return;
 				next = await this.advance(this.cur).catch(() => null);
-				if (!next) break;
+				if (!next) {
+					// Hourly and daily may have nothing to show although later images exist: explain why nothing played.
+					if (this.step !== 'all' && this.step !== playedStep && !this.isAtLatest())
+						toast('No later ' + this.step + 's to play in ' + STEPS[this.step] + ' mode.  Switch to ' + STEPS.all + ' to play the rest of this ' + this.step + '.');
+					break;
+				}
 			}
 			const ts = this.tsOf(next);
 			const showToken = ++this.showToken;
@@ -584,6 +591,7 @@ class Viewer {
 			if (token !== this.playToken || showToken !== this.showToken) return;
 			base = dueTime();
 			this.cur = next;
+			playedStep = step;
 			this.updateUi();
 			if (img) this.display(img, ts, ++this.navSeq);
 			this.preloadAhead(next);
